@@ -13,6 +13,7 @@ import functions_framework
 from google.cloud import bigquery
 from google.cloud.exceptions import NotFound
 from datetime import datetime, timedelta, timezone
+from collections import defaultdict
 
 import os
 
@@ -361,8 +362,9 @@ def process_new_games(request):
 def translate_daily(request):
     """최신일(KST collected_at 기준) 리뷰 중 미번역 건을 한국어로 번역
 
-    - 스케줄: 00:00, 03:00, 06:00 KST (하루 3회)
+    - 스케줄: 03:00, 09:00, 13:00, 17:00 KST (하루 4회, deploy.sh 참조)
     - 실행당 최대 2000건
+    - 우선순위: 비추천 → 리뷰 많은 게임 → 최신순 (아래 ORDER BY 주석 참조)
     - 연속 실패 10회 시 조기 종료 후 성공분만 MERGE
     - 기존 translate_text_ko IS NULL 백로그는 대상 아님 (최신일만 처리)
     """
@@ -382,7 +384,23 @@ def translate_daily(request):
         target_date = max_date_row[0].max_date  # datetime.date
         print(f"번역 대상 날짜 (KST): {target_date}")
 
-        # 2. 해당 날짜 미번역 개수
+        # 2. 한국어 리뷰는 번역이 필요 없으므로 일괄 복사로 먼저 처리.
+        #    개별 루프에 태우면 HTTP 호출은 안 해도 MAX_PER_RUN 슬롯을 그대로
+        #    잡아먹는다 (하루 ~500건). 여기서 빼면 그만큼 실번역에 쓸 수 있다.
+        ko_copy = bq_client.query(f"""
+            UPDATE `{PROJECT_ID}.{DATASET}.reviews`
+            SET review_text_ko = review_text
+            WHERE review_text_ko IS NULL
+              AND review_text IS NOT NULL
+              AND TRIM(review_text) != ''
+              AND LOWER(language) IN ('korean', 'koreana')
+              AND DATE(TIMESTAMP(collected_at), "Asia/Seoul") = DATE '{target_date}'
+        """)
+        ko_copy.result()
+        if ko_copy.num_dml_affected_rows:
+            print(f"한국어 리뷰 {ko_copy.num_dml_affected_rows}건 원문 복사 (번역 생략)")
+
+        # 3. 해당 날짜 미번역 개수
         count_query = f"""
             SELECT COUNT(*) AS c
             FROM `{PROJECT_ID}.{DATASET}.reviews`
@@ -399,15 +417,52 @@ def translate_daily(request):
         limit = min(MAX_PER_RUN, total_null)
         print(f"총 미번역 {total_null}개 / 이번 실행 {limit}개 처리")
 
-        # 3. 번역 대상 조회
+        # 4. 번역 대상 조회
+        # 한국어는 위 2단계에서 원문 복사로 처리했으므로 여기서 제외한다.
+        #   (COALESCE 없이 LOWER(language) NOT IN (...) 만 쓰면 language가 NULL일 때
+        #    조건이 NULL이 되어 해당 행이 통째로 탈락한다. 현재 NULL은 없지만 방어)
+        # 우선순위: ① 비추천 먼저 ② 게임 전체 리뷰수 많은 순 ③ 최신순
+        #   ① 비추천은 하루 ~2,900건이라 실효 캐패시티(~5,900) 안에서 전량 소화된다.
+        #      추천에 섞여 30%만 번역되던 것을 100%로 끌어올리는 게 핵심.
+        #      voted_up NULL은 현재 없지만 유입되더라도 맨 뒤로 (NULLS LAST).
+        #   ② "그날 리뷰수"가 아니라 review_summary의 누적 리뷰수 기준.
+        #      그날 수집량은 게임당 99건 캡이라 변별력이 없고, Palworld처럼
+        #      누적은 크지만 그날 적게 들어온 게임이 부당하게 밀린다.
+        # 게임당 상한 200건 — 현재 수집이 게임당 최대 99건이라 실제로는 걸리지
+        # 않지만, 한 게임이 회차 예산을 독식하는 상황을 구조적으로 막아둔다.
         query = f"""
+            WITH game_total AS (
+                SELECT app_id, total_reviews
+                FROM (
+                    SELECT app_id, total_reviews,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY app_id ORDER BY collected_at DESC
+                           ) AS rn
+                    FROM `{PROJECT_ID}.{DATASET}.review_summary`
+                )
+                WHERE rn = 1
+            ),
+            cand AS (
+                SELECT r.app_id, r.recommendation_id, r.review_text, r.language,
+                       r.voted_up, r.collected_at,
+                       COALESCE(t.total_reviews, 0) AS game_total_reviews
+                FROM `{PROJECT_ID}.{DATASET}.reviews` r
+                LEFT JOIN game_total t USING (app_id)
+                WHERE r.review_text_ko IS NULL
+                  AND r.review_text IS NOT NULL
+                  AND TRIM(r.review_text) != ''
+                  AND LOWER(COALESCE(r.language, '')) NOT IN ('korean', 'koreana')
+                  AND DATE(TIMESTAMP(r.collected_at), "Asia/Seoul") = DATE '{target_date}'
+                QUALIFY ROW_NUMBER() OVER (
+                    PARTITION BY r.app_id
+                    ORDER BY r.voted_up ASC, r.collected_at DESC
+                ) <= 200
+            )
             SELECT app_id, recommendation_id, review_text, language
-            FROM `{PROJECT_ID}.{DATASET}.reviews`
-            WHERE review_text_ko IS NULL
-            AND review_text IS NOT NULL
-            AND TRIM(review_text) != ''
-            AND DATE(TIMESTAMP(collected_at), "Asia/Seoul") = DATE '{target_date}'
-            ORDER BY collected_at DESC
+            FROM cand
+            ORDER BY voted_up ASC NULLS LAST,
+                     game_total_reviews DESC,
+                     collected_at DESC
             LIMIT {limit}
         """
         rows = list(bq_client.query(query).result())
@@ -502,7 +557,12 @@ def collect_player_counts(request):
         all_app_ids = list(existing_ids)
         print(f"동시접속자 수집 대상: {len(all_app_ids)}개 게임")
 
+        # 100건마다 중간 저장. 마지막에 한 번만 insert하면 타임아웃 시
+        # 그때까지 모은 수백 건이 통째로 날아간다 (하루 8회 중 1회만 남던 원인).
+        # collected_at은 루프 시작 시각으로 고정 — 중간 저장해도 한 슬롯으로 묶인다.
+        BATCH = 100
         rows = []
+        collected = 0
         for app_id in all_app_ids:
             count = get_player_count(app_id)
             if count is not None:
@@ -511,14 +571,20 @@ def collect_player_counts(request):
                     "player_count": count,
                     "collected_at": now,
                 })
-            time.sleep(0.3)
+            if len(rows) >= BATCH:
+                insert_rows("player_counts", rows)
+                collected += len(rows)
+                rows = []
+            time.sleep(0.05)
 
-        insert_rows("player_counts", rows)
+        if rows:
+            insert_rows("player_counts", rows)
+            collected += len(rows)
 
         result = {
             "status": "success",
             "games": len(all_app_ids),
-            "collected": len(rows),
+            "collected": collected,
         }
         print(f"동시접속자 수집 완료: {result}")
         return json.dumps(result), 200
@@ -583,15 +649,26 @@ def analyze_daily(request):
 
         _ensure_analysis_tables()
 
-        # 대상 게임 목록
-        games_query = f"""
-            SELECT DISTINCT app_id
+        # 대상 리뷰 일괄 조회 (게임별로 나눠 쿼리하면 reviews 전체를 게임 수만큼
+        # 반복 스캔하게 됨 — reviews는 파티션/클러스터가 없어 WHERE app_id 로는
+        # 스캔량이 줄지 않는다. 하루치를 1회 스캔으로 받아 app_id별로 나눈다)
+        reviews_query = f"""
+            SELECT app_id, voted_up, review_text_ko
             FROM `{PROJECT_ID}.{DATASET}.reviews`
             WHERE review_text_ko IS NOT NULL
               AND TRIM(review_text_ko) != ''
               AND DATE(TIMESTAMP(collected_at), "Asia/Seoul") = DATE '{target_date}'
+            QUALIFY ROW_NUMBER() OVER (
+                PARTITION BY app_id ORDER BY recommendation_id
+            ) <= 300
         """
-        app_ids = [r.app_id for r in bq_client.query(games_query).result()]
+        by_app = defaultdict(list)
+        for r in bq_client.query(reviews_query).result():
+            by_app[r.app_id].append(
+                {"voted_up": r.voted_up, "review_text_ko": r.review_text_ko}
+            )
+
+        app_ids = sorted(by_app)
         print(f"분석 대상 게임: {len(app_ids)}개")
         if not app_ids:
             return json.dumps({"status": "success", "target_date": str(target_date), "analyzed_games": 0}), 200
@@ -611,16 +688,7 @@ def analyze_daily(request):
         today_str = str(target_date)
 
         for i, app_id in enumerate(app_ids):
-            review_query = f"""
-                SELECT voted_up, review_text_ko
-                FROM `{PROJECT_ID}.{DATASET}.reviews`
-                WHERE app_id = {app_id}
-                  AND review_text_ko IS NOT NULL
-                  AND TRIM(review_text_ko) != ''
-                  AND DATE(TIMESTAMP(collected_at), "Asia/Seoul") = DATE '{target_date}'
-                LIMIT 300
-            """
-            reviews = list(bq_client.query(review_query).result())
+            reviews = by_app[app_id]
             if not reviews:
                 continue
 

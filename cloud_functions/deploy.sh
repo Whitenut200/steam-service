@@ -82,7 +82,9 @@ if [ "$MODE" = "functions" ] || [ "$MODE" = "all" ]; then
     deploy_fn process-new-games    process_new_games     512MB  3600s  "ITAD_API_KEY=${ITAD_API_KEY}"
     deploy_fn translate-daily      translate_daily       1024MB 3600s
     deploy_fn analyze-daily        analyze_daily         2048MB 3600s
-    deploy_fn collect-player-counts collect_player_counts 256MB  300s
+    # 900s: 485개 순차 수집이 300s 안에 안 끝나 매번 504로 죽던 이슈
+    #       (실측 소요 175s + Steam 스로틀링 시 지연 여유)
+    deploy_fn collect-player-counts collect_player_counts 256MB  900s
 fi
 
 # ── 스케줄러 설정 ─────────────────────────────────────────
@@ -98,7 +100,7 @@ if [ "$MODE" = "schedulers" ] || [ "$MODE" = "all" ]; then
     # 매일 20:00 KST — 최신일 번역완료 리뷰 텍스트 분석
     upsert_scheduler analyze-daily-job          "0 20 * * *"  analyze-daily
     # 3시간마다 (00:30 오프셋) — 동시접속자수
-    upsert_scheduler collect-player-counts-job  "30 */3 * * *" collect-player-counts  "300s"
+    upsert_scheduler collect-player-counts-job  "30 */3 * * *" collect-player-counts  "900s"
 fi
 
 echo "=== 완료 ==="
