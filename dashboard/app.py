@@ -95,10 +95,26 @@ PROJECT_ID = os.getenv("GCP_PROJECT_ID", "steam-service-492701")
 DATASET = os.getenv("BQ_DATASET", "steam_data")
 TABLE = f"{PROJECT_ID}.{DATASET}"
 
+# 첫 진입 시 선택될 게임. 기본은 Palworld 고정.
+#   app_id → 해당 게임에 고정
+#   "auto" → 최근 24시간 평균 동접 1위 게임을 자동 선택 (매일 바뀔 수 있음)
+DEFAULT_APP_ID = os.getenv("DEFAULT_APP_ID", "1623730")
+DEFAULT_APP_ID = None if DEFAULT_APP_ID.lower() == "auto" else int(DEFAULT_APP_ID)
+
 
 @st.cache_resource
 def get_client():
     return bigquery.Client(project=PROJECT_ID)
+
+
+def review_date_range_clause(start_date: str = None, end_date: str = None,
+                             col: str = "timestamp_created") -> str:
+    """reviews 테이블(작성 시각 = UNIX seconds) KST 날짜 범위 필터 조각.
+    범위가 없으면 빈 문자열 = 전체 기간."""
+    if not (start_date and end_date):
+        return ""
+    kst_date = f"DATE(TIMESTAMP_SECONDS({col}), 'Asia/Seoul')"
+    return f"AND {kst_date} BETWEEN DATE '{start_date}' AND DATE '{end_date}'"
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -140,6 +156,21 @@ def load_game_list():
         ORDER BY name
     """
     return get_client().query(query).to_dataframe()
+
+
+@st.cache_data(ttl=1800)
+def load_top_player_app_id():
+    """최근 24시간 평균 동접 1위 게임의 app_id (데이터 없으면 None)."""
+    query = f"""
+        SELECT app_id
+        FROM `{TABLE}.player_counts`
+        WHERE TIMESTAMP(collected_at) >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 1 DAY)
+        GROUP BY app_id
+        ORDER BY AVG(player_count) DESC
+        LIMIT 1
+    """
+    df = get_client().query(query).to_dataframe()
+    return int(df.iloc[0]["app_id"]) if len(df) > 0 else None
 
 
 @st.cache_data(ttl=3600)
@@ -261,12 +292,7 @@ def load_news(app_id: int, limit: int = 20):
 @st.cache_data(ttl=3600)
 def load_avg_playtime(app_id: int, start_date: str = None, end_date: str = None):
     """리뷰 작성자 기준 평균 플레이타임 (분 → 시간). 옵션: 작성 날짜 범위."""
-    range_clause = ""
-    if start_date and end_date:
-        range_clause = (
-            f"AND DATE(TIMESTAMP_SECONDS(timestamp_created), 'Asia/Seoul') "
-            f"BETWEEN DATE '{start_date}' AND DATE '{end_date}'"
-        )
+    range_clause = review_date_range_clause(start_date, end_date)
     query = f"""
         SELECT AVG(playtime_forever) as avg_min
         FROM `{TABLE}.reviews`
@@ -282,12 +308,7 @@ def load_avg_playtime(app_id: int, start_date: str = None, end_date: str = None)
 @st.cache_data(ttl=3600)
 def load_min_max_playtime(app_id: int, start_date: str = None, end_date: str = None):
     """리뷰 작성자 기준 최저/최고 플레이타임 (분 → 시간). 옵션: 작성 날짜 범위."""
-    range_clause = ""
-    if start_date and end_date:
-        range_clause = (
-            f"AND DATE(TIMESTAMP_SECONDS(timestamp_created), 'Asia/Seoul') "
-            f"BETWEEN DATE '{start_date}' AND DATE '{end_date}'"
-        )
+    range_clause = review_date_range_clause(start_date, end_date)
     query = f"""
         SELECT MIN(playtime_forever) as min_min, MAX(playtime_forever) as max_min
         FROM `{TABLE}.reviews`
@@ -327,14 +348,10 @@ def load_reviews_by_day(app_id: int, days: int = None, start_date: str = None, e
 
 
 @st.cache_data(ttl=3600)
-def load_reviews_list(app_id: int, limit: int = 300, start_date: str = None, end_date: str = None):
+def load_reviews_list(app_id: int, limit: int = 300, start_date: str = None,
+                      end_date: str = None):
     """리뷰 목록 (필터/정렬은 in-memory 처리). 옵션: 작성 날짜 범위."""
-    range_clause = ""
-    if start_date and end_date:
-        range_clause = (
-            f"AND DATE(TIMESTAMP_SECONDS(timestamp_created), 'Asia/Seoul') "
-            f"BETWEEN DATE '{start_date}' AND DATE '{end_date}'"
-        )
+    range_clause = review_date_range_clause(start_date, end_date)
     query = f"""
         SELECT review_text, review_text_ko, voted_up, language,
                timestamp_created, playtime_forever
@@ -404,12 +421,7 @@ def load_review_summary_range(app_id: int, start_date: str, end_date: str):
 @st.cache_data(ttl=3600)
 def load_language_by_vote(app_id: int, start_date: str = None, end_date: str = None):
     """언어별 리뷰수 (추천/비추천 분리). 옵션: 작성 날짜 범위."""
-    range_clause = ""
-    if start_date and end_date:
-        range_clause = (
-            f"AND DATE(TIMESTAMP_SECONDS(timestamp_created), 'Asia/Seoul') "
-            f"BETWEEN DATE '{start_date}' AND DATE '{end_date}'"
-        )
+    range_clause = review_date_range_clause(start_date, end_date)
     query = f"""
         SELECT voted_up, language, COUNT(*) as cnt
         FROM `{TABLE}.reviews`
@@ -424,54 +436,42 @@ def load_language_by_vote(app_id: int, start_date: str = None, end_date: str = N
 @st.cache_data(ttl=3600)
 def load_keyword_analysis(app_id: int, polarity: str, limit: int = 20,
                           start_date: str = None, end_date: str = None):
-    """키워드 분석 — 옵션: collected_date 범위로 합산, 아니면 최신 1일."""
+    """키워드 분석 — collected_date 범위 합산, 범위 없으면 최신 1일.
+    하루 분석량이 번역 커버리지에 좌우돼 들쭉날쭉하므로 호출부는 범위를 넘기는 게 좋다."""
     if start_date and end_date:
-        where = (
-            f"app_id = {app_id} AND polarity = '{polarity}' "
-            f"AND collected_date BETWEEN DATE '{start_date}' AND DATE '{end_date}'"
-        )
-        query = f"""
-            SELECT keyword, ANY_VALUE(pos_tag) AS pos_tag, SUM(count) AS count, AVG(ratio) AS ratio
-            FROM `{TABLE}.keyword_analysis`
-            WHERE {where}
-            GROUP BY keyword
-            ORDER BY count DESC
-            LIMIT {limit}
-        """
+        range_clause = f"AND collected_date BETWEEN DATE '{start_date}' AND DATE '{end_date}'"
     else:
-        query = f"""
-            SELECT keyword, pos_tag, count, ratio
-            FROM `{TABLE}.keyword_analysis`
-            WHERE app_id = {app_id}
-              AND polarity = '{polarity}'
-              AND collected_date = (
-                  SELECT MAX(collected_date)
-                  FROM `{TABLE}.keyword_analysis`
-                  WHERE app_id = {app_id}
-              )
-            ORDER BY count DESC
-            LIMIT {limit}
-        """
+        range_clause = (
+            f"AND collected_date = ("
+            f"SELECT MAX(collected_date) FROM `{TABLE}.keyword_analysis` WHERE app_id = {app_id})"
+        )
+    query = f"""
+        SELECT keyword, ANY_VALUE(pos_tag) AS pos_tag, SUM(count) AS count, AVG(ratio) AS ratio
+        FROM `{TABLE}.keyword_analysis`
+        WHERE app_id = {app_id} AND polarity = '{polarity}'
+          {range_clause}
+        GROUP BY keyword
+        ORDER BY count DESC
+        LIMIT {limit}
+    """
     return get_client().query(query).to_dataframe()
 
 
 @st.cache_data(ttl=3600)
 def load_category_analysis(app_id: int, start_date: str = None, end_date: str = None):
-    """카테고리 감성분석 — 옵션: 범위 합산, 아니면 최신 1일."""
+    """카테고리 감성분석 — collected_date 범위 합산, 범위 없으면 최신 1일."""
     if start_date and end_date:
-        where = (
-            f"app_id = {app_id} "
-            f"AND collected_date BETWEEN DATE '{start_date}' AND DATE '{end_date}'"
-        )
+        range_clause = f"AND collected_date BETWEEN DATE '{start_date}' AND DATE '{end_date}'"
     else:
-        where = (
-            f"app_id = {app_id} AND collected_date = ("
+        range_clause = (
+            f"AND collected_date = ("
             f"SELECT MAX(collected_date) FROM `{TABLE}.category_analysis` WHERE app_id = {app_id})"
         )
     query = f"""
         SELECT polarity, category, subcategory, SUM(count) as count
         FROM `{TABLE}.category_analysis`
-        WHERE {where}
+        WHERE app_id = {app_id}
+          {range_clause}
         GROUP BY polarity, category, subcategory
         ORDER BY count DESC
     """
@@ -621,10 +621,30 @@ if games_df.empty:
     st.stop()
 
 game_options = {f"{row['name']} ({row['app_id']})": row['app_id'] for _, row in games_df.iterrows()}
+game_labels = list(game_options.keys())
+
+# 기본 선택: DEFAULT_APP_ID 지정 시 그 게임, 아니면 최근 24h 동접 1위
+def _default_label() -> str:
+    target = DEFAULT_APP_ID
+    if target is None:
+        try:
+            target = load_top_player_app_id()
+        except Exception:
+            target = None
+    if target is not None:
+        for label, app_id in game_options.items():
+            if app_id == target:
+                return label
+    return game_labels[0]
+
+# selectbox의 index=는 위젯이 이미 생성된 세션에선 무시된다.
+# 세션 최초 진입 시 값을 직접 심어야 기본 게임이 확실히 적용된다.
+if "game_select" not in st.session_state:
+    st.session_state["game_select"] = _default_label()
 
 search_col, tab_col = st.columns([2, 3])
 with search_col:
-    selected_label = st.selectbox("게임 검색", options=list(game_options.keys()), index=0)
+    selected_label = st.selectbox("게임 검색", options=game_labels, key="game_select")
 with tab_col:
     st.markdown('<div style="margin-top:28px;"></div>', unsafe_allow_html=True)
     tab = st.radio(
@@ -1104,6 +1124,15 @@ elif tab == "Reviews & Playtime":
 
     rng_detail = anchor_range(7)  # anchor 시 7일 창, 아니면 None
 
+    # 차트·리뷰 목록용 창. anchor 없으면 오늘 포함 최근 7일 (KST)
+    _win = rng_detail or (
+        (pd.Timestamp.now(tz="Asia/Seoul").normalize() - pd.Timedelta(days=6)).strftime("%Y-%m-%d"),
+        pd.Timestamp.now(tz="Asia/Seoul").strftime("%Y-%m-%d"),
+    )
+
+    _period_label = "7일" if rng_detail else "최근 7일"
+
+    # 상단 카드 4개는 전체 누적 기준 (anchor 활성 시에만 해당 구간으로 좁힌다)
     if rng_detail:
         rs = load_review_summary_range(selected_app_id, rng_detail[0], rng_detail[1])
         total, positive = rs["total"], rs["positive"]
@@ -1152,13 +1181,12 @@ elif tab == "Reviews & Playtime":
 </div>""", unsafe_allow_html=True)
 
         # 중간1 좌: 7일 평균 playtime_at_review (추천/비추천 라인)
-        _pt_title = "7일 평균 플레이 타임" if rng_detail else "최근 7일 평균 플레이 타임"
+        _pt_title = f"{_period_label} 평균 플레이 타임"
         render_title_with_legend(
             _pt_title,
             [("추천", "#78a843"), ("비추천", "#c0563f")],
         )
-        pt_df = (load_playtime_at_review_7d(selected_app_id, start_date=rng_detail[0], end_date=rng_detail[1])
-                 if rng_detail else load_playtime_at_review_7d(selected_app_id, days=7))
+        pt_df = load_playtime_at_review_7d(selected_app_id, start_date=_win[0], end_date=_win[1])
         if not pt_df.empty:
             pt_df["day"] = pd.to_datetime(pt_df["day"])
             fig_pt = go.Figure()
@@ -1185,13 +1213,12 @@ elif tab == "Reviews & Playtime":
             st.info("최근 7일 playtime_at_review 데이터 없음")
 
         # 중간2 좌: 리뷰수 stacked bar (추천/비추천)
-        _rv_title = "7일 리뷰수" if rng_detail else "최근 7일 리뷰수"
+        _rv_title = f"{_period_label} 리뷰수"
         render_title_with_legend(
             _rv_title,
             [("추천", "#78a843"), ("비추천", "#c0563f")],
         )
-        daily_df = (load_reviews_by_day(selected_app_id, start_date=rng_detail[0], end_date=rng_detail[1])
-                    if rng_detail else load_reviews_by_day(selected_app_id, days=7))
+        daily_df = load_reviews_by_day(selected_app_id, start_date=_win[0], end_date=_win[1])
         if not daily_df.empty:
             daily_df["day"] = pd.to_datetime(daily_df["day"])
             daily_df["positive"] = daily_df["positive"].astype(int)
@@ -1253,13 +1280,13 @@ elif tab == "Reviews & Playtime":
 </div>""", unsafe_allow_html=True)
 
         # 중간1 우: 언어 비중 파이 2개 (추천/비추천, Top 5 + 기타 hover)
+        _lang_title = f"{_period_label} 언어 비중"
         st.markdown(
             '<div style="color:#fff; font-size:1.5rem; font-weight:bold; margin-top:40px; margin-bottom:8px;">'
-            '언어 비중 (추천 / 비추천)</div>',
+            f'{_lang_title} (추천 / 비추천)</div>',
             unsafe_allow_html=True,
         )
-        lang_df = (load_language_by_vote(selected_app_id, start_date=rng_detail[0], end_date=rng_detail[1])
-                   if rng_detail else load_language_by_vote(selected_app_id))
+        lang_df = load_language_by_vote(selected_app_id, start_date=_win[0], end_date=_win[1])
 
         def prepare_pie(df_v, top_n=5):
             if df_v.empty:
@@ -1306,18 +1333,15 @@ elif tab == "Reviews & Playtime":
 
         # 중간2 우: 키워드 빈도 표 (추천/비추천 좌우)
         TAG_LABEL = {"NNG": "명사", "NNP": "고유", "VA": "형용사"}
+        _kw_title = f"{_period_label} 키워드 빈도"
         st.markdown(
             '<div style="height:40px;"></div>'
             '<div style="color:#fff; font-size:1.5rem; font-weight:bold; margin-bottom:8px;">'
-            '키워드 빈도 (추천 / 비추천)</div>',
+            f'{_kw_title} (추천 / 비추천)</div>',
             unsafe_allow_html=True,
         )
-        if rng_detail:
-            pos_kw = load_keyword_analysis(selected_app_id, "positive", 20, start_date=rng_detail[0], end_date=rng_detail[1])
-            neg_kw = load_keyword_analysis(selected_app_id, "negative", 20, start_date=rng_detail[0], end_date=rng_detail[1])
-        else:
-            pos_kw = load_keyword_analysis(selected_app_id, "positive", 20)
-            neg_kw = load_keyword_analysis(selected_app_id, "negative", 20)
+        pos_kw = load_keyword_analysis(selected_app_id, "positive", 20, start_date=_win[0], end_date=_win[1])
+        neg_kw = load_keyword_analysis(selected_app_id, "negative", 20, start_date=_win[0], end_date=_win[1])
 
         def render_keyword_table(df, accent_color):
             if df.empty:
@@ -1357,9 +1381,8 @@ elif tab == "Reviews & Playtime":
     spacer_col, table_col = st.columns([1.5, 4])
     with table_col:
         st.subheader(" ")
-        st.subheader("리뷰 목록")
-        reviews_df = (load_reviews_list(selected_app_id, limit=300, start_date=rng_detail[0], end_date=rng_detail[1])
-                      if rng_detail else load_reviews_list(selected_app_id, limit=300))
+        st.subheader(f"{_period_label} 리뷰 목록")
+        reviews_df = load_reviews_list(selected_app_id, limit=300, start_date=_win[0], end_date=_win[1])
 
         if reviews_df.empty:
             st.info("리뷰 데이터 없음")
