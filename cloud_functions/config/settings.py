@@ -10,7 +10,8 @@ GCS_BUCKET = os.getenv("GCS_BUCKET", "steam-service-492701-data")
 
 # Steam API
 STEAM_API_BASE = "https://store.steampowered.com/api"
-STEAM_REVIEW_API = "https://store.steampowered.com/appreviews"
+# 구 store.steampowered.com/appreviews/<appid>?json=1 은 2026-10-22 Valve가 종료 (홈페이지로 302)
+STEAM_REVIEW_API = "https://api.steampowered.com/IUserReviewsService/GetAppReviews/v1/"
 STEAM_NEWS_API = "https://api.steampowered.com/ISteamNews/GetNewsForApp/v2"
 STEAM_SPY_API = "https://steamspy.com/api.php"
 

@@ -42,7 +42,9 @@ deploy_fn() {
 
 # 스케줄러 생성/업데이트 (idempotent)
 upsert_scheduler() {
-    local name=$1 schedule=$2 uri_path=$3 deadline="${4:-1800s}"
+    local name=$1 schedule=$2 uri_path=$3 deadline="${4:-1800s}" retries=$5
+    local retry_flag=()
+    [ -n "$retries" ] && retry_flag=(--max-retry-attempts="$retries")
     local uri="${BASE_URI}/${uri_path}"
     # query string 제거한 audience (Cloud Run은 base URL로 검증)
     local audience="${BASE_URI}/${uri_path%%\?*}"
@@ -58,6 +60,7 @@ upsert_scheduler() {
             --oidc-token-audience="$audience" \
             --location="$REGION" \
             --attempt-deadline="$deadline" \
+            "${retry_flag[@]}" \
             --project="$PROJECT_ID"
     else
         echo ">>> create scheduler: $name"
@@ -70,6 +73,7 @@ upsert_scheduler() {
             --oidc-token-audience="$audience" \
             --location="$REGION" \
             --attempt-deadline="$deadline" \
+            "${retry_flag[@]}" \
             --project="$PROJECT_ID"
     fi
 }
@@ -92,7 +96,9 @@ fi
 if [ "$MODE" = "schedulers" ] || [ "$MODE" = "all" ]; then
     echo "=== Cloud Scheduler 설정 ==="
     # 매일 01:00 KST — 전날 데이터 수집
-    upsert_scheduler collect-daily-job          "0 1 * * *"   collect-daily
+    # 재시도 0: 함수가 ~40분 걸려 스케줄러 30분 제한(최대값)을 넘기면 실패로 보고 재실행 →
+    #          Steam 호출이 겹쳐 두 번째 실행은 전부 429 로 실패하던 문제 (2026-12)
+    upsert_scheduler collect-daily-job          "0 1 * * *"   collect-daily  "1800s" 0
     # 매일 02:00 KST — 신규 게임 ITAD+뉴스
     upsert_scheduler process-new-games-job      "0 2 * * *"   process-new-games
     # 매일 03,09,13,17 KST — 최신일 수집분 번역 (4회, 2000×4=8000 capacity)

@@ -259,6 +259,7 @@ def collect_daily(request):
         # 5. 전날 리뷰 + 리뷰 요약 (KST 기준, 번역은 translate_daily에서)
         yesterday_reviews = []
         review_summaries = []
+        review_failures = 0
         for app_id in all_app_ids:
             try:
                 reviews, query_summary = collect_yesterday_reviews(app_id, max_reviews=100)
@@ -279,6 +280,7 @@ def collect_daily(request):
                         "collected_at": now,
                     })
             except Exception as e:
+                review_failures += 1
                 print(f"  리뷰 수집 실패 (app_id={app_id}): {e}")
             time.sleep(0.5)
 
@@ -286,8 +288,19 @@ def collect_daily(request):
         insert_rows("reviews", yesterday_reviews)
         _append_review_summary(review_summaries)
 
+        # 리뷰 수집이 절반 이상 실패하면 ERROR 로그 — 2026-10-22 API 종료가 7주간
+        # status=success 로 묻혔던 일 재발 방지. 200은 유지(500이면 스케줄러가 재실행해 부하만 늘어남)
+        status = "success"
+        if all_app_ids and review_failures >= len(all_app_ids) / 2:
+            status = "review_collection_failed"
+            print(json.dumps({
+                "severity": "ERROR",
+                "message": f"리뷰 수집 실패 {review_failures}/{len(all_app_ids)}개 게임",
+            }, ensure_ascii=False))
+
         result = {
-            "status": "success",
+            "status": status,
+            "review_failures": review_failures,
             "new_games": len(new_games),
             "price_snapshots": len(price_snapshots),
             "yesterday_news": len(yesterday_news),
