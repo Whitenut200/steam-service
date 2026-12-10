@@ -42,6 +42,44 @@ def _categorize_z(z: float | None, labels: tuple[str, ...] = Z_LABELS) -> str | 
     return labels[4]
 
 
+_WEEKDAY_KO = ("월", "화", "수", "목", "금", "토", "일")
+_MONTHS_EN = {m: i + 1 for i, m in enumerate(
+    ("january", "february", "march", "april", "may", "june", "july",
+     "august", "september", "october", "november", "december"))}
+_ANNOUNCE_WORDS = ("coming soon", "announc", "launches", "will launch", "releasing", "예정", "예고", "출시일")
+
+
+def _notice_type(title: str, event_date) -> dict:
+    """뉴스 제목이 '이미 나온 업데이트'인지 '앞으로 나올 업데이트 예고'인지 추정.
+
+    제목 속 날짜(예: 'December 15', '12월 15일')가 게시일보다 뒤면 예고로 본다.
+    날짜가 없어도 예고성 단어(coming soon, announce, 예정 등)가 있으면 예고.
+    """
+    import re
+    from datetime import date as _date
+    t = (title or "").lower()
+    mentioned = None
+    m = re.search(r"(" + "|".join(_MONTHS_EN) + r")\s+(\d{1,2})", t)
+    if m:
+        mon, day = _MONTHS_EN[m.group(1)], int(m.group(2))
+    else:
+        m = re.search(r"(\d{1,2})\s*월\s*(\d{1,2})\s*일", t)
+        mon, day = (int(m.group(1)), int(m.group(2))) if m else (None, None)
+    if mon:
+        try:
+            mentioned = _date(event_date.year, mon, day)
+            if mentioned < event_date and (event_date - mentioned).days > 180:
+                mentioned = _date(event_date.year + 1, mon, day)  # 연말 → 다음해 예고
+        except ValueError:
+            mentioned = None
+
+    if mentioned and mentioned > event_date:
+        return {"공지_유형": "업데이트_예고", "예고된_일자": mentioned.isoformat()}
+    if any(w in t for w in _ANNOUNCE_WORDS) and not mentioned:
+        return {"공지_유형": "업데이트_예고", "예고된_일자": None}
+    return {"공지_유형": "업데이트_또는_소식", "예고된_일자": None}
+
+
 def _two_proportion_z(pos1: int, n1: int, pos2: int, n2: int) -> float | None:
     """두 비율 차이 z-test (pooled SE). pos2/n2 - pos1/n1 의 z 반환."""
     if n1 == 0 or n2 == 0:
@@ -166,6 +204,7 @@ def get_patch_impact(client, app_id: int) -> dict | None:
     return {
         "이벤트_제목": title,
         "이벤트_일자": event_ts.date().isoformat(),
+        **_notice_type(title, event_ts.date()),
         "추천률_변화": review_delta,
         "동접_변화": player_delta,
     }
@@ -341,11 +380,21 @@ def get_player_anomaly(client, app_id: int) -> dict | None:
     for r in recent:
         z = (float(r.avg_players) - mu) / sd
         if abs(z) >= ANOMALY_Z:
+            wd = r.d.weekday()
+            same_wd = [float(b.avg_players) for b in rows[:-7] if b.d.weekday() == wd]
+            same_wd_avg = mean(same_wd) if same_wd else None
             anomalies.append({
                 "date": r.d.isoformat(),
+                "요일": _WEEKDAY_KO[wd],
+                "주말": wd >= 5,
                 "avg_players": int(r.avg_players),
                 "z_score": round(z, 2),
                 "기준_avg": int(mu),
+                "평소_대비_pct": round((float(r.avg_players) - mu) / mu * 100, 1) if mu > 0 else None,
+                # 같은 요일끼리 비교 — 주말 효과 걸러내기용
+                "같은요일_기준_avg": int(same_wd_avg) if same_wd_avg else None,
+                "같은요일_대비_pct": round((float(r.avg_players) - same_wd_avg) / same_wd_avg * 100, 1)
+                    if same_wd_avg else None,
             })
     if not anomalies:
         return None
@@ -389,10 +438,25 @@ def get_player_anomaly(client, app_id: int) -> dict | None:
 
 # ── 통합 ──────────────────────────────────────────────────
 
+def _patch_sale_overlap(patch: dict | None, sale: dict | None) -> bool:
+    """패치 ±7일 윈도와 세일 윈도가 하루라도 겹치면 True (효과 분리 불가)."""
+    if not patch or not sale:
+        return False
+    from datetime import date as _date, timedelta
+    ev = _date.fromisoformat(patch["이벤트_일자"])
+    p_start, p_end = ev - timedelta(days=7), ev + timedelta(days=7)
+    s_start = _date.fromisoformat(sale["세일_시작"])
+    s_end = _date.fromisoformat(sale["세일_종료"])
+    return p_start <= s_end and s_start <= p_end
+
+
 def get_event_signals(client, app_id: int) -> dict:
+    patch = get_patch_impact(client, app_id)
+    sale = get_sale_impact(client, app_id)
     return {
-        "패치_임팩트": get_patch_impact(client, app_id),
-        "세일_효과": get_sale_impact(client, app_id),
+        "패치_임팩트": patch,
+        "세일_효과": sale,
+        "패치_세일_기간_겹침": _patch_sale_overlap(patch, sale),
         "부정_키워드_급증": get_keyword_surge(client, app_id),
         "동접_이상치": get_player_anomaly(client, app_id),
     }
