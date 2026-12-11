@@ -192,11 +192,13 @@ def get_patch_impact(client, app_id: int) -> dict | None:
         if len(bl) >= MIN_BASELINE_DAYS and stdev(bl) > 0:
             mu, sd = mean(bl), stdev(bl)
             z_score = round((a - mu) / sd, 2)
+        mu_bl = mean(bl) if bl else None
+        # 표시용 % 와 유의성 판정을 같은 기준(평소 = 60일 중 패치 ±7일 제외)으로 맞춘다.
+        # 직전 7일 대비 % 는 판정 기준과 달라 "8% 늘었지만 평소 범위" 같은 어긋난 문장을 만들어 뺐다.
         player_delta = {
-            "before_avg": int(b),
             "after_avg": int(a),
-            "delta_pct": round((a - b) / b * 100, 1) if b > 0 else None,
-            "baseline_avg": int(mean(bl)) if bl else None,
+            "평소_대비_pct": round((a - mu_bl) / mu_bl * 100, 1) if mu_bl else None,
+            "baseline_avg": int(mu_bl) if mu_bl else None,
             "baseline_std": int(stdev(bl)) if len(bl) >= MIN_BASELINE_DAYS and stdev(bl) > 0 else None,
             "z_score": z_score,
             "유의성": _categorize_z(z_score),
@@ -293,9 +295,9 @@ def get_sale_impact(client, app_id: int) -> dict | None:
         "할인율": int(max_pct),
         "세일_시작": sale_start.isoformat(),
         "세일_종료": sale_end.isoformat(),
-        "직전_avg": int(b),
         "세일중_avg": int(d),
-        "변화율_pct": round((d - b) / b * 100, 1) if b > 0 else None,
+        # 표시용 % 와 유의성 판정 모두 평소(60일 중 세일일 제외) 기준
+        "평소_대비_pct": round((d - mean(bl)) / mean(bl) * 100, 1) if bl and mean(bl) > 0 else None,
         "baseline_avg": int(mean(bl)) if bl else None,
         "baseline_std": int(stdev(bl)) if len(bl) >= MIN_BASELINE_DAYS and stdev(bl) > 0 else None,
         "z_score": z_score,
