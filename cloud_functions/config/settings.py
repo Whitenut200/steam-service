@@ -22,4 +22,8 @@ ITAD_API_BASE = "https://api.isthereanydeal.com"
 # 수집 설정
 REVIEW_BATCH_SIZE = 100  # 한 번에 가져올 리뷰 수
 MAX_REVIEWS_PER_GAME = 300  # 게임당 최대 리뷰 수
+# 일일 리뷰 수집은 한국어만 (2026-12-11~). 번역 없이 Kiwi 로 원문 분석.
+# 상한은 폭주 방지용 — 하루 한국어 리뷰가 이만큼 되는 게임은 사실상 없음
+REVIEW_LANGUAGE = "koreana"
+MAX_KO_REVIEWS_PER_GAME = 2000
 TOP_GAMES_COUNT = 500  # 수집 대상 상위 게임 수

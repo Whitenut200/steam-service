@@ -84,7 +84,6 @@ if [ "$MODE" = "functions" ] || [ "$MODE" = "all" ]; then
     echo "=== Cloud Functions 배포 ==="
     deploy_fn collect-daily        collect_daily         512MB  3600s
     deploy_fn process-new-games    process_new_games     512MB  3600s  "ITAD_API_KEY=${ITAD_API_KEY}"
-    deploy_fn translate-daily      translate_daily       1024MB 3600s
     deploy_fn analyze-daily        analyze_daily         2048MB 3600s
     # 900s: 485개 순차 수집이 300s 안에 안 끝나 매번 504로 죽던 이슈
     #       (실측 소요 175s + Steam 스로틀링 시 지연 여유)
@@ -102,7 +101,6 @@ if [ "$MODE" = "schedulers" ] || [ "$MODE" = "all" ]; then
     # 매일 02:00 KST — 신규 게임 ITAD+뉴스
     upsert_scheduler process-new-games-job      "0 2 * * *"   process-new-games
     # 매일 03,09,13,17 KST — 최신일 수집분 번역 (4회, 2000×4=8000 capacity)
-    upsert_scheduler translate-daily-job        "0 3,9,13,17 * * *" translate-daily
     # 매일 20:00 KST — 최신일 번역완료 리뷰 텍스트 분석
     upsert_scheduler analyze-daily-job          "0 20 * * *"  analyze-daily
     # 3시간마다 (00:30 오프셋) — 동시접속자수

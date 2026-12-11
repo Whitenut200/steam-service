@@ -1,10 +1,9 @@
 """Cloud Functions 엔트리포인트 — Steam 데이터 수집 자동화
 
-함수 4개:
+함수 3개 (translate_daily 는 2026-12-11 제거 — 리뷰를 한국어만 수집):
 1. collect_daily: 매일 실행 — 트렌딩 신규 게임 등록 + 전체 게임 일별 데이터 수집
 2. process_new_games: 매일 실행 — GCS에 저장된 신규 게임의 ITAD 가격이력 + 전체 뉴스 수집
-3. translate_daily: 매일 실행 — 번역 안 된 리뷰 번역
-4. collect_player_counts: 3시간마다 — 전체 게임 동시접속자수 수집
+3. collect_player_counts: 3시간마다 — 전체 게임 동시접속자수 수집
 """
 from __future__ import annotations
 import json
@@ -23,7 +22,7 @@ from collectors.price_snapshot import get_price_snapshot
 from collectors.price_history import collect_price_history
 from collectors.news import get_game_news, get_yesterday_news
 from collectors.player_count import get_player_count
-from config.settings import KST, GCS_BUCKET
+from config.settings import KST, GCS_BUCKET, REVIEW_LANGUAGE, MAX_KO_REVIEWS_PER_GAME
 
 PROJECT_ID = os.getenv("GCP_PROJECT_ID", "steam-service-492701")
 DATASET = os.getenv("BQ_DATASET", "steam_data")
@@ -32,16 +31,7 @@ bq_client = bigquery.Client(project=PROJECT_ID)
 NEW_GAMES_GCS_PREFIX = "new_games"
 
 # 함수별로만 쓰이는 클라이언트는 지연 초기화
-_translator = None
 _storage_client = None
-
-
-def _get_translator():
-    global _translator
-    if _translator is None:
-        from deep_translator import GoogleTranslator
-        _translator = GoogleTranslator(source="auto", target="ko")
-    return _translator
 
 
 def _get_storage_client():
@@ -94,27 +84,6 @@ def _delete_new_game_ids():
 
 
 # ── 헬퍼 ──────────────────────────────────────────────────
-
-def translate_to_ko(text: str, language: str = "") -> str | None:
-    """번역 성공 시 한국어 반환, 실패 시 None (BQ에서 NULL로 남아 재시도됨)"""
-    if not text or not text.strip():
-        return None
-    if language and language.lower() in ("korean", "koreana"):
-        return text
-    # deep-translator는 요청당 최대 5000자 제한
-    snippet = text[:4900]
-    for attempt in range(3):
-        try:
-            result = _get_translator().translate(snippet)
-            if result:
-                return result
-        except Exception as e:
-            if attempt == 2:
-                print(f"  번역 실패: {e}")
-            else:
-                time.sleep(1.5)
-    return None
-
 
 def insert_rows(table_name: str, rows: list[dict]):
     if not rows:
@@ -256,15 +225,21 @@ def collect_daily(request):
         yesterday_news = _dedup_news(yesterday_news)
         insert_rows("news", yesterday_news)
 
-        # 5. 전날 리뷰 + 리뷰 요약 (KST 기준, 번역은 translate_daily에서)
+        # 5. 전날 한국어 리뷰 + 리뷰 요약 (KST 기준, 번역 없음)
         yesterday_reviews = []
         review_summaries = []
         review_failures = 0
         for app_id in all_app_ids:
             try:
-                reviews, query_summary = collect_yesterday_reviews(app_id, max_reviews=100)
+                reviews, query_summary = collect_yesterday_reviews(
+                    app_id, max_reviews=MAX_KO_REVIEWS_PER_GAME, language=REVIEW_LANGUAGE
+                )
                 for r in reviews:
                     r["collected_at"] = now
+                    # 한국어만 수집하므로 번역 없이 원문을 그대로 — analyze_daily 는
+                    # review_text_ko 가 채워진 리뷰만 분석한다 (번역 스케줄러는 정지)
+                    if r.get("language") in ("koreana", "korean"):
+                        r["review_text_ko"] = r.get("review_text", "")
                 yesterday_reviews.extend(reviews)
 
                 total = query_summary.get("total_reviews", 0)
@@ -366,196 +341,6 @@ def process_new_games(request):
 
     except Exception as e:
         print(f"신규 게임 처리 실패: {e}")
-        return json.dumps({"status": "error", "message": str(e)}), 500
-
-
-# ── 3. translate_daily ─────────────────────────────────────
-
-@functions_framework.http
-def translate_daily(request):
-    """최신일(KST collected_at 기준) 리뷰 중 미번역 건을 한국어로 번역
-
-    - 스케줄: 03:00, 09:00, 13:00, 17:00 KST (하루 4회, deploy.sh 참조)
-    - 실행당 최대 2000건
-    - 우선순위: 비추천 → 리뷰 많은 게임 → 최신순 (아래 ORDER BY 주석 참조)
-    - 연속 실패 10회 시 조기 종료 후 성공분만 MERGE
-    - 기존 translate_text_ko IS NULL 백로그는 대상 아님 (최신일만 처리)
-    """
-    MAX_PER_RUN = 2000
-    MAX_CONSECUTIVE_FAILS = 10
-    try:
-        # 1. 최신일 파악 (reviews 테이블 내 collected_at의 KST 최대 날짜)
-        max_date_query = f"""
-            SELECT MAX(DATE(TIMESTAMP(collected_at), "Asia/Seoul")) AS max_date
-            FROM `{PROJECT_ID}.{DATASET}.reviews`
-            WHERE review_text IS NOT NULL AND TRIM(review_text) != ''
-        """
-        max_date_row = list(bq_client.query(max_date_query).result())
-        if not max_date_row or max_date_row[0].max_date is None:
-            print("리뷰 데이터 없음")
-            return json.dumps({"status": "success", "translated": 0}), 200
-        target_date = max_date_row[0].max_date  # datetime.date
-        print(f"번역 대상 날짜 (KST): {target_date}")
-
-        # 2. 한국어 리뷰는 번역이 필요 없으므로 일괄 복사로 먼저 처리.
-        #    개별 루프에 태우면 HTTP 호출은 안 해도 MAX_PER_RUN 슬롯을 그대로
-        #    잡아먹는다 (하루 ~500건). 여기서 빼면 그만큼 실번역에 쓸 수 있다.
-        ko_copy = bq_client.query(f"""
-            UPDATE `{PROJECT_ID}.{DATASET}.reviews`
-            SET review_text_ko = review_text
-            WHERE review_text_ko IS NULL
-              AND review_text IS NOT NULL
-              AND TRIM(review_text) != ''
-              AND LOWER(language) IN ('korean', 'koreana')
-              AND DATE(TIMESTAMP(collected_at), "Asia/Seoul") = DATE '{target_date}'
-        """)
-        ko_copy.result()
-        if ko_copy.num_dml_affected_rows:
-            print(f"한국어 리뷰 {ko_copy.num_dml_affected_rows}건 원문 복사 (번역 생략)")
-
-        # 3. 해당 날짜 미번역 개수
-        count_query = f"""
-            SELECT COUNT(*) AS c
-            FROM `{PROJECT_ID}.{DATASET}.reviews`
-            WHERE review_text_ko IS NULL
-              AND review_text IS NOT NULL
-              AND TRIM(review_text) != ''
-              AND DATE(TIMESTAMP(collected_at), "Asia/Seoul") = DATE '{target_date}'
-        """
-        total_null = list(bq_client.query(count_query).result())[0].c
-        if total_null == 0:
-            print(f"{target_date} 미번역 리뷰 없음")
-            return json.dumps({"status": "success", "translated": 0, "target_date": str(target_date)}), 200
-
-        limit = min(MAX_PER_RUN, total_null)
-        print(f"총 미번역 {total_null}개 / 이번 실행 {limit}개 처리")
-
-        # 4. 번역 대상 조회
-        # 한국어는 위 2단계에서 원문 복사로 처리했으므로 여기서 제외한다.
-        #   (COALESCE 없이 LOWER(language) NOT IN (...) 만 쓰면 language가 NULL일 때
-        #    조건이 NULL이 되어 해당 행이 통째로 탈락한다. 현재 NULL은 없지만 방어)
-        # 우선순위: ① 비추천 먼저 ② 게임 전체 리뷰수 많은 순 ③ 최신순
-        #   ① 비추천은 하루 ~2,900건이라 실효 캐패시티(~5,900) 안에서 전량 소화된다.
-        #      추천에 섞여 30%만 번역되던 것을 100%로 끌어올리는 게 핵심.
-        #      voted_up NULL은 현재 없지만 유입되더라도 맨 뒤로 (NULLS LAST).
-        #   ② "그날 리뷰수"가 아니라 review_summary의 누적 리뷰수 기준.
-        #      그날 수집량은 게임당 99건 캡이라 변별력이 없고, Palworld처럼
-        #      누적은 크지만 그날 적게 들어온 게임이 부당하게 밀린다.
-        # 게임당 상한 200건 — 현재 수집이 게임당 최대 99건이라 실제로는 걸리지
-        # 않지만, 한 게임이 회차 예산을 독식하는 상황을 구조적으로 막아둔다.
-        query = f"""
-            WITH game_total AS (
-                SELECT app_id, total_reviews
-                FROM (
-                    SELECT app_id, total_reviews,
-                           ROW_NUMBER() OVER (
-                               PARTITION BY app_id ORDER BY collected_at DESC
-                           ) AS rn
-                    FROM `{PROJECT_ID}.{DATASET}.review_summary`
-                )
-                WHERE rn = 1
-            ),
-            cand AS (
-                SELECT r.app_id, r.recommendation_id, r.review_text, r.language,
-                       r.voted_up, r.collected_at,
-                       COALESCE(t.total_reviews, 0) AS game_total_reviews
-                FROM `{PROJECT_ID}.{DATASET}.reviews` r
-                LEFT JOIN game_total t USING (app_id)
-                WHERE r.review_text_ko IS NULL
-                  AND r.review_text IS NOT NULL
-                  AND TRIM(r.review_text) != ''
-                  AND LOWER(COALESCE(r.language, '')) NOT IN ('korean', 'koreana')
-                  AND DATE(TIMESTAMP(r.collected_at), "Asia/Seoul") = DATE '{target_date}'
-                QUALIFY ROW_NUMBER() OVER (
-                    PARTITION BY r.app_id
-                    ORDER BY r.voted_up ASC, r.collected_at DESC
-                ) <= 200
-            )
-            SELECT app_id, recommendation_id, review_text, language
-            FROM cand
-            ORDER BY voted_up ASC NULLS LAST,
-                     game_total_reviews DESC,
-                     collected_at DESC
-            LIMIT {limit}
-        """
-        rows = list(bq_client.query(query).result())
-        print(f"번역 대상: {len(rows)}개 리뷰")
-
-        if not rows:
-            return json.dumps({"status": "success", "translated": 0}), 200
-
-        # 번역 (실패한 건 None → 다음 실행 때 재시도)
-        translated_rows = []
-        fail_count = 0
-        consecutive_fails = 0
-        aborted = False
-        for i, row in enumerate(rows):
-            ko_text = translate_to_ko(row.review_text, row.language)
-            if ko_text is None:
-                fail_count += 1
-                consecutive_fails += 1
-                if consecutive_fails >= MAX_CONSECUTIVE_FAILS:
-                    print(f"  연속 실패 {consecutive_fails}회 → 조기 종료 (Google Translate 차단 의심)")
-                    aborted = True
-                    break
-                continue
-            consecutive_fails = 0
-            translated_rows.append({
-                "app_id": row.app_id,
-                "recommendation_id": row.recommendation_id,
-                "review_text_ko": ko_text,
-            })
-            if (i + 1) % 100 == 0:
-                print(f"  [{i+1}/{len(rows)}] 번역 완료 (실패 {fail_count})")
-            time.sleep(0.3)
-
-        print(f"번역 성공 {len(translated_rows)}개 / 실패 {fail_count}개{' (조기종료)' if aborted else ''}")
-        if not translated_rows:
-            return json.dumps({"status": "aborted" if aborted else "success", "translated": 0, "failed": fail_count}), 200
-
-        # load job으로 임시 테이블 적재 (스트리밍 버퍼 없음 → 즉시 MERGE 가능)
-        temp_table_id = f"{PROJECT_ID}.{DATASET}.reviews_translated_temp"
-        bq_client.query(f"DROP TABLE IF EXISTS `{temp_table_id}`").result()
-
-        table_ref = bq_client.dataset(DATASET).table("reviews_translated_temp")
-        job_config = bigquery.LoadJobConfig(
-            source_format=bigquery.SourceFormat.NEWLINE_DELIMITED_JSON,
-            schema=[
-                bigquery.SchemaField("app_id", "INT64"),
-                bigquery.SchemaField("recommendation_id", "STRING"),
-                bigquery.SchemaField("review_text_ko", "STRING"),
-            ],
-            write_disposition="WRITE_TRUNCATE",
-        )
-        load_job = bq_client.load_table_from_json(translated_rows, table_ref, job_config=job_config)
-        load_job.result()
-        print(f"임시 테이블 적재 완료: {len(translated_rows)}개")
-
-        # MERGE (스트리밍 버퍼 대기 불필요)
-        merge_query = f"""
-            MERGE `{PROJECT_ID}.{DATASET}.reviews` AS target
-            USING `{temp_table_id}` AS source
-            ON target.app_id = source.app_id
-               AND target.recommendation_id = source.recommendation_id
-            WHEN MATCHED THEN
-                UPDATE SET review_text_ko = source.review_text_ko
-        """
-        bq_client.query(merge_query).result()
-
-        # 임시 테이블 삭제
-        bq_client.query(f"DROP TABLE IF EXISTS `{temp_table_id}`").result()
-
-        result = {
-            "status": "aborted" if aborted else "success",
-            "translated": len(translated_rows),
-            "failed": fail_count,
-            "target_date": str(target_date),
-        }
-        print(f"번역 완료: {result}")
-        return json.dumps(result), 200
-
-    except Exception as e:
-        print(f"번역 실패: {e}")
         return json.dumps({"status": "error", "message": str(e)}), 500
 
 

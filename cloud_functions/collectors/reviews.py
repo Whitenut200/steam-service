@@ -76,6 +76,7 @@ def collect_reviews_since(
     since_timestamp: int,
     max_reviews: int = MAX_REVIEWS_PER_GAME,
     until_timestamp: int | None = None,
+    language: str = "all",
 ) -> tuple[list, dict]:
     """특정 시간 이후 작성된 리뷰만 수집. (reviews, query_summary) 튜플 반환
 
@@ -88,7 +89,7 @@ def collect_reviews_since(
     query_summary = {}
 
     while len(all_reviews) < max_reviews:
-        data = get_reviews(app_id, cursor=cursor, date_range=date_range)
+        data = get_reviews(app_id, cursor=cursor, language=language, date_range=date_range)
 
         # 첫 페이지에서 query_summary 캡처
         if not query_summary and "query_summary" in data:
@@ -136,8 +137,13 @@ def collect_reviews_since(
     return all_reviews[:max_reviews], query_summary
 
 
-def collect_yesterday_reviews(app_id: int, max_reviews: int = MAX_REVIEWS_PER_GAME) -> tuple[list, dict]:
-    """KST 기준 전날 리뷰만 수집. (reviews, query_summary) 튜플 반환"""
+def collect_yesterday_reviews(
+    app_id: int, max_reviews: int = MAX_REVIEWS_PER_GAME, language: str = "all"
+) -> tuple[list, dict]:
+    """KST 기준 전날 리뷰만 수집. (reviews, query_summary) 튜플 반환
+
+    language 는 리뷰 목록에만 적용 — query_summary(누적 통계)는 항상 전체 언어 기준.
+    """
     kst_today = datetime.now(KST).replace(hour=0, minute=0, second=0, microsecond=0)
     kst_yesterday = kst_today - timedelta(days=1)
 
@@ -145,7 +151,9 @@ def collect_yesterday_reviews(app_id: int, max_reviews: int = MAX_REVIEWS_PER_GA
     until_ts = int(kst_today.timestamp())
 
     # 날짜 범위로 받아야 리뷰 많은 게임도 '오늘' 리뷰에 밀려 0건이 되지 않음
-    reviews, _ = collect_reviews_since(app_id, since_ts, max_reviews, until_timestamp=until_ts)
+    reviews, _ = collect_reviews_since(
+        app_id, since_ts, max_reviews, until_timestamp=until_ts, language=language
+    )
     reviews = [r for r in reviews if since_ts <= r["timestamp_created"] < until_ts]
     # 전체 누적 통계는 날짜 범위 없이 따로 (review_summary 테이블용)
     data = get_reviews(app_id, num_per_page=1)
