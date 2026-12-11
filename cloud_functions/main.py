@@ -22,7 +22,7 @@ from collectors.price_snapshot import get_price_snapshot
 from collectors.price_history import collect_price_history
 from collectors.news import get_game_news, get_yesterday_news
 from collectors.player_count import get_player_count
-from config.settings import KST, GCS_BUCKET, REVIEW_LANGUAGE, MAX_KO_REVIEWS_PER_GAME
+from config.settings import KST, GCS_BUCKET, REVIEW_LANGUAGE, MAX_DAILY_REVIEWS_PER_GAME
 
 PROJECT_ID = os.getenv("GCP_PROJECT_ID", "steam-service-492701")
 DATASET = os.getenv("BQ_DATASET", "steam_data")
@@ -225,19 +225,19 @@ def collect_daily(request):
         yesterday_news = _dedup_news(yesterday_news)
         insert_rows("news", yesterday_news)
 
-        # 5. 전날 한국어 리뷰 + 리뷰 요약 (KST 기준, 번역 없음)
+        # 5. 전날 리뷰(전체 언어) + 리뷰 요약 (KST 기준, 번역 없음)
         yesterday_reviews = []
         review_summaries = []
         review_failures = 0
         for app_id in all_app_ids:
             try:
                 reviews, query_summary = collect_yesterday_reviews(
-                    app_id, max_reviews=MAX_KO_REVIEWS_PER_GAME, language=REVIEW_LANGUAGE
+                    app_id, max_reviews=MAX_DAILY_REVIEWS_PER_GAME, language=REVIEW_LANGUAGE
                 )
                 for r in reviews:
                     r["collected_at"] = now
-                    # 한국어만 수집하므로 번역 없이 원문을 그대로 — analyze_daily 는
-                    # review_text_ko 가 채워진 리뷰만 분석한다 (번역 스케줄러는 정지)
+                    # 텍스트 분석은 한국어만: 한국어 리뷰는 원문을 review_text_ko 에 — analyze_daily 는
+                    # review_text_ko 가 채워진 리뷰만 분석한다. 다른 언어는 NULL (번역 없음)
                     if r.get("language") in ("koreana", "korean"):
                         r["review_text_ko"] = r.get("review_text", "")
                 yesterday_reviews.extend(reviews)

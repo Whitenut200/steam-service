@@ -1,11 +1,15 @@
-"""한국어 리뷰 백필 + 날짜별 텍스트 분석 (2026-12-11, 한국어만 수집 전환 후)
+"""리뷰 백필 + 날짜별 텍스트 분석 (2026-12-11)
+
+수집 언어는 config.settings.REVIEW_LANGUAGE (현재 전체 언어). 처음엔 한국어만 채웠고(10/5~12/9),
+이후 전체 언어로 다시 돌려 다른 언어 리뷰를 추가한다 — 이미 있는 한국어 리뷰는 중복이라 건너뜀.
+텍스트 분석은 한국어 리뷰만 (review_text_ko = 한국어 원문, 다른 언어는 NULL).
 
 대시보드/AI 코멘트가 "오늘 기준" 값을 모두 낼 수 있을 만큼 과거 한국어 리뷰를 채운다.
   - 패치 영향(event_signals): 최근 60일 뉴스 ±7일 리뷰 → 리뷰 작성일 기준 67일 전부터
   - 키워드 급증: keyword_analysis 최근 35일
 
 동작
-  1) 게임마다 [start, end] 전체를 날짜 범위 1회 요청으로 받아 (한국어만) 작성일별로 나눔
+  1) 게임마다 [start, end] 전체를 날짜 범위 1회 요청으로 받아 작성일별로 나눔
      → 날짜×게임마다 요청하는 것보다 수십 배 빠름
   2) collected_at = 작성일 다음날 01:00 KST (collect_daily 가 정상 수집했을 때와 같은 값)
      review_text_ko = 원문 (한국어라 번역 불필요, analyze 가 이 칼럼을 읽음)
@@ -103,7 +107,8 @@ def collect(client, app_ids: list[int], start: datetime, end: datetime, dry_run:
                     continue
                 day = datetime.fromtimestamp(ts, KST).replace(hour=0, minute=0, second=0, microsecond=0)
                 r["collected_at"] = (day + timedelta(days=1, hours=1)).isoformat()
-                r["review_text_ko"] = r.get("review_text", "")
+                if r.get("language") in ("koreana", "korean"):
+                    r["review_text_ko"] = r.get("review_text", "")
                 per_day[day.strftime("%Y-%m-%d")] += 1
                 buf.append(r)
                 total_seen += 1

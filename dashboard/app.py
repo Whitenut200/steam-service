@@ -94,9 +94,9 @@ def _ai_card_html(title: str, body: str) -> str:
 KO_ONLY_NOTICE_HTML = (
     '<div style="background:rgba(224,165,38,0.10); border-left:3px solid #e0a526; '
     'border-radius:6px; padding:8px 12px; margin:4px 0 10px; color:#e6e6e6; font-size:13px;">'
-    '⚠ 텍스트 분석은 비용 &amp; 품질을 위해 <b>한국어 리뷰만</b> 사용합니다.'
-    '<div style="color:#aaa; font-size:12px; margin-top:2px;">'
-    '리뷰 수·플레이타임·언어 차트는 2026-12-11 이후 한국어 리뷰 기준 (이전 기간은 다른 언어 포함)</div></div>'
+    '⚠ 텍스트 분석(카테고리·키워드)과 리뷰 목록은 비용 &amp; 품질을 위해 <b>한국어 리뷰만</b> 사용합니다.'
+    '<span style="color:#aaa; font-size:12px; margin-left:8px;">'
+    '리뷰 수·평가·플레이타임·추천/비추천은 전체 언어 기준입니다.</span></div>'
 )
 
 
@@ -367,7 +367,7 @@ def load_reviews_list(app_id: int, limit: int = 300, start_date: str = None,
                timestamp_created, playtime_forever
         FROM `{TABLE}.reviews`
         WHERE app_id = {app_id}
-          AND language = 'koreana'  -- 2026-12-11 이전 데이터엔 다른 언어가 섞여 있음
+          AND language IN ('koreana', 'korean')  -- 리뷰 목록은 한국어만 (텍스트 분석과 같은 기준)
           AND review_text IS NOT NULL
           AND TRIM(review_text) != ''
           {range_clause}
@@ -461,21 +461,6 @@ def load_review_summary_range(app_id: int, start_date: str, end_date: str):
         "positive": int(r["positive"] or 0),
         "negative": int(r["negative"] or 0),
     }
-
-
-@st.cache_data(ttl=3600)
-def load_language_by_vote(app_id: int, start_date: str = None, end_date: str = None):
-    """언어별 리뷰수 (추천/비추천 분리). 옵션: 작성 날짜 범위."""
-    range_clause = review_date_range_clause(start_date, end_date)
-    query = f"""
-        SELECT voted_up, language, COUNT(*) as cnt
-        FROM `{TABLE}.reviews`
-        WHERE app_id = {app_id} AND language IS NOT NULL
-          {range_clause}
-        GROUP BY voted_up, language
-        ORDER BY cnt DESC
-    """
-    return get_client().query(query).to_dataframe()
 
 
 @st.cache_data(ttl=3600)
@@ -752,6 +737,9 @@ if anchor_date is not None:
             st.session_state["anchor_title"] = None
             st.rerun()
 
+# 데이터 기준 안내 — 게임 검색과 본문 사이 (전 탭 공통)
+st.markdown(KO_ONLY_NOTICE_HTML, unsafe_allow_html=True)
+
 # Overview/Reviews&Playtime은 7일 창, Price&Players는 14일 창 (anchor 활성 시)
 # "패치 날짜 포함 N일" 의미 → anchor_date ~ anchor_date + (N-1) (inclusive)
 def anchor_range(window_days: int):
@@ -921,7 +909,6 @@ if tab == "Overview":
         # 카테고리별 레이더 차트 (긍정/부정 좌우 분리, 하위 카테고리 7축)
         st.subheader(" ")
         st.subheader("카테고리별 분석")
-        st.markdown(KO_ONLY_NOTICE_HTML, unsafe_allow_html=True)
         cat_df = (load_category_analysis(selected_app_id, start_date=rng_main[0], end_date=rng_main[1])
                   if rng_main else load_category_analysis(selected_app_id))
         if not cat_df.empty:
@@ -1181,9 +1168,6 @@ elif tab == "Reviews & Playtime":
     # Tab: Reviews & Playtime (리뷰 & 플레이타임 분석)
     # ══════════════════════════════════════════════════════
 
-    POS_COLORS = ["#4c6b22", "#5f8f2f", "#78a843", "#9cc36a", "#b8d98a", "#888"]
-    NEG_COLORS = ["#5a1a1a", "#8b2e2e", "#a94442", "#c0563f", "#d67a65", "#888"]
-
     rng_detail = anchor_range(7)  # anchor 시 7일 창, 아니면 None
 
     # 차트·리뷰 목록용 창. anchor 없으면 오늘 포함 최근 7일 (KST)
@@ -1329,82 +1313,13 @@ elif tab == "Reviews & Playtime":
         else:
             st.info("최근 7일 리뷰 데이터 없음")
 
-    # ── 우측: 카드 2개 + 언어 파이 2개 + 키워드 빈도(공란) ──
-    with col_right:
-        st.markdown('<div style="margin-top:60px;"></div>', unsafe_allow_html=True)
-
-        # 카드 2개: 평균 플레이타임 / 최저·최고 플레이타임
-        st.markdown(f"""<div style="display:flex; gap:8px; height:110px;">
-<div style="flex:1; background:#323E4D; border-radius:20px; padding:20px; display:flex; flex-direction:column; justify-content:center;">
-<div style="color:#aaa; font-size:13px;">평균 플레이타임</div>
-<div style="color:#fff; font-size:24px; font-weight:bold; margin-top:8px;">{avg_hours:,}시간</div>
-</div>
-<div style="flex:1; background:#323E4D; border-radius:20px; padding:20px; display:flex; flex-direction:column; justify-content:center;">
-<div style="color:#aaa; font-size:13px;">최저 · 최고 플레이타임</div>
-<div style="color:#fff; font-size:20px; font-weight:bold; margin-top:8px;">{min_hours:,} ~ {max_hours:,}<span style="font-size:14px; font-weight:normal; color:#aaa;"> 시간</span></div>
-</div>
-</div>""", unsafe_allow_html=True)
-
-        # 중간1 우: 언어 비중 파이 2개 (추천/비추천, Top 5 + 기타 hover)
-        _lang_title = f"{_period_label} 언어 비중"
-        st.markdown(
-            '<div style="color:#fff; font-size:1.5rem; font-weight:bold; margin-top:40px; margin-bottom:8px;">'
-            f'{_lang_title} (추천 / 비추천)</div>',
-            unsafe_allow_html=True,
-        )
-        lang_df = load_language_by_vote(selected_app_id, start_date=_win[0], end_date=_win[1])
-
-        def prepare_pie(df_v, top_n=5):
-            if df_v.empty:
-                return [], [], []
-            ds = df_v.sort_values("cnt", ascending=False)
-            top = ds.head(top_n)
-            others = ds.iloc[top_n:]
-            labels = top["language"].tolist()
-            values = top["cnt"].astype(int).tolist()
-            customdata = [""] * len(labels)
-            if len(others) > 0:
-                labels.append("기타")
-                values.append(int(others["cnt"].sum()))
-                detail = "<br>".join(
-                    f"{r['language']}: {int(r['cnt']):,}" for _, r in others.iterrows()
-                )
-                customdata.append("<br>" + detail)
-            return labels, values, customdata
-
-        pie_cols = st.columns([1, 1])
-        for i, (v, title, accent, palette) in enumerate([
-            (True, "추천", "#78a843", POS_COLORS), (False, "비추천", "#c0563f", NEG_COLORS)
-        ]):
-            with pie_cols[i]:
-                st.markdown(f'<div style="color:#fff; font-size:14px; font-weight:bold; margin-top:5px;">{title}</div>', unsafe_allow_html=True)
-                df_v = lang_df[lang_df["voted_up"] == v]
-                labels, values, customdata = prepare_pie(df_v)
-                if labels:
-                    fig = go.Figure(data=[go.Pie(
-                        labels=labels, values=values, customdata=customdata,
-                        hovertemplate="<b>%{label}</b><br>%{value:,}개 (%{percent})%{customdata}<extra></extra>",
-                        marker=dict(colors=palette[:len(labels)]),
-                        textinfo="label+percent", textfont_size=10,
-                    )])
-                    fig.update_layout(
-                        paper_bgcolor="rgba(0,0,0,0)", font_color="#ccc",
-                        margin=dict(t=20, b=10, l=0, r=10), height=275,
-                        showlegend=False,
-                        hoverlabel=dict(bgcolor="#323E4D", font_size=12, font_color="#fff"),
-                    )
-                    st.plotly_chart(fig, use_container_width=True)
-                else:
-                    st.info(f"{title} 데이터 없음")
-
-        # 중간2 우: 키워드 빈도 표 (추천/비추천 좌우)
+        # 하단 중앙: 키워드 빈도 표 (리뷰수 아래, 추천/비추천 좌우)
         TAG_LABEL = {"NNG": "명사", "NNP": "고유", "VA": "형용사"}
         _kw_title = f"{_period_label} 키워드 빈도"
         st.markdown(
             '<div style="height:40px;"></div>'
             '<div style="color:#fff; font-size:1.5rem; font-weight:bold; margin-bottom:8px;">'
-            f'{_kw_title} (추천 / 비추천)</div>'
-            + KO_ONLY_NOTICE_HTML,
+            f'{_kw_title} (추천 / 비추천)</div>',
             unsafe_allow_html=True,
         )
         pos_kw = load_keyword_analysis(selected_app_id, "positive", 20, start_date=_win[0], end_date=_win[1])
@@ -1444,11 +1359,29 @@ elif tab == "Reviews & Playtime":
             st.markdown('<div style="color:#fff; font-size:14px; font-weight:bold; margin-bottom:6px;margin-top:5px;">비추천 키워드 TOP 20</div>', unsafe_allow_html=True)
             st.markdown(render_keyword_table(neg_kw, "#fff"), unsafe_allow_html=True)
 
-    # ── 하단: 리뷰 목록 (중앙+우측 너비) ─────────────────
-    spacer_col, table_col = st.columns([1.5, 4])
-    with table_col:
-        st.subheader(" ")
-        st.subheader(f"{_period_label} 리뷰 목록")
+
+    # ── 우측: 카드 2개 + 리뷰 목록 ──
+    with col_right:
+        st.markdown('<div style="margin-top:60px;"></div>', unsafe_allow_html=True)
+
+        # 카드 2개: 평균 플레이타임 / 최저·최고 플레이타임
+        st.markdown(f"""<div style="display:flex; gap:8px; height:110px;">
+<div style="flex:1; background:#323E4D; border-radius:20px; padding:20px; display:flex; flex-direction:column; justify-content:center;">
+<div style="color:#aaa; font-size:13px;">평균 플레이타임</div>
+<div style="color:#fff; font-size:24px; font-weight:bold; margin-top:8px;">{avg_hours:,}시간</div>
+</div>
+<div style="flex:1; background:#323E4D; border-radius:20px; padding:20px; display:flex; flex-direction:column; justify-content:center;">
+<div style="color:#aaa; font-size:13px;">최저 · 최고 플레이타임</div>
+<div style="color:#fff; font-size:20px; font-weight:bold; margin-top:8px;">{min_hours:,} ~ {max_hours:,}<span style="font-size:14px; font-weight:normal; color:#aaa;"> 시간</span></div>
+</div>
+</div>""", unsafe_allow_html=True)
+
+        # 중간 우: 리뷰 목록 (언어 비중 파이는 한국어만 수집하면서 삭제, 2026-12-11)
+        st.markdown(
+            '<div style="color:#fff; font-size:1.5rem; font-weight:bold; margin-top:40px; margin-bottom:8px;">'
+            f'{_period_label} 리뷰 목록</div>',
+            unsafe_allow_html=True,
+        )
         reviews_df = load_reviews_list(selected_app_id, limit=300, start_date=_win[0], end_date=_win[1])
 
         if reviews_df.empty:
@@ -1496,7 +1429,7 @@ elif tab == "Reviews & Playtime":
             render_scrollable_table(
                 headers=[("날짜", 100), ("추천", 80), ("플레이", 80), ("리뷰", None)],
                 rows_html=rows_html,
-                height=500,
+                height=950,  # 중앙 열(플레이타임·리뷰수·키워드) 높이에 맞춤
                 extra_style=" margin-top:8px;",
             )
 
