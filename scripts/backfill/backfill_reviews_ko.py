@@ -127,9 +127,10 @@ def analyze_date(client, target_date: str, dry_run: bool):
     from analyzers.text_analysis import analyze_reviews
 
     q = f"""
-        SELECT app_id, voted_up, review_text_ko
+        SELECT app_id, voted_up, COALESCE(review_text_ko, review_text) AS review_text_ko
         FROM `{PROJECT_ID}.{DATASET}.reviews`
-        WHERE review_text_ko IS NOT NULL AND TRIM(review_text_ko) != ''
+        -- 한국어라 원문 = 분석 텍스트. review_text_ko 가 비어 있어도(스트리밍 적재 직후 등) 원문으로 분석
+        WHERE TRIM(COALESCE(review_text_ko, review_text, '')) != ''
           AND LOWER(COALESCE(language, '')) IN ('koreana', 'korean')
           AND DATE(TIMESTAMP(collected_at), "Asia/Seoul") = DATE '{target_date}'
         QUALIFY ROW_NUMBER() OVER (PARTITION BY app_id ORDER BY recommendation_id) <= {ANALYZE_PER_GAME}
