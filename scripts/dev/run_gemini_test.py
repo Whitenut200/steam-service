@@ -1,7 +1,7 @@
 """Gemini Vertex AI 연결 테스트 — thinking ON/OFF 비교
 
 사용법:
-  python first/run_gemini_test.py
+  python scripts/dev/run_gemini_test.py
 
 비교:
   - thinking ON (기본값) — 응답 전 내부 추론 → 품질 ↑, 비용 ↑
@@ -10,7 +10,7 @@
 import sys
 import os
 
-_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, _root)
 
 from utils.env import init_env

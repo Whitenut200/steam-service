@@ -56,24 +56,30 @@
 
 ```
 steam_service/
+├── cloud_functions/       # GCP Cloud Functions (배포 단위 — 이 폴더만 업로드)
+│   ├── main.py            # collect_daily / process_new_games / analyze_daily / collect_player_counts
+│   ├── collectors/        # Steam·ITAD API 수집기 (게임, 리뷰, 뉴스, 가격, 동접)
+│   ├── analyzers/         # Kiwi 기반 카테고리·키워드 분석
+│   ├── config/            # 설정 (KST, 리뷰 수집 언어·상한)
+│   └── deploy.sh          # 함수 + 스케줄러 배포 스크립트
+├── dashboard/
+│   └── app.py             # Streamlit 대시보드 (3탭 + AI popover)
 ├── analyses/              # AI 코멘트 분석 모듈 (3섹션 9항목)
 │   ├── sentiment_summary.py    # ① 감성 요약 통합
 │   ├── tfidf_keywords.py       # ① TF-IDF 차별화 키워드
 │   ├── segment_signals.py      # ② 코호트 + 언어 갭
 │   ├── event_signals.py        # ③ 패치/세일/키워드 surge/동접 이상치
 │   └── gemini_comment.py       # 3섹션 프롬프트 + Gemini 호출
-├── collectors/            # Steam/ITAD API 수집기
-├── cloud_functions/       # GCP Cloud Functions 엔트리포인트
-│   ├── main.py            # 5개 함수 정의
-│   └── deploy.sh          # 함수 + 스케줄러 배포 스크립트
-├── dashboard/
-│   └── app.py             # Streamlit 대시보드 (3탭 + AI popover)
 ├── bigquery/
-│   ├── schema.sql         # 8개 테이블 스키마
+│   ├── schema.sql         # 테이블 스키마
 │   └── views.sql          # 분석용 뷰
-├── utils/                 # 공통 헬퍼 (BQ client, 환경, 번역)
-├── first/                 # 초기 데이터 적재 스크립트
-└── config/                # 설정 (KST, GCS bucket)
+├── utils/                 # 공통 헬퍼 (BQ client, 환경변수)
+├── scripts/               # 로컬 실행 스크립트 (배포 안 됨)
+│   ├── init/              # 초기 적재 (게임 목록, 뉴스·리뷰, 가격 이력)
+│   ├── backfill/          # 과거 데이터 재수집·재분석
+│   └── dev/               # 분석·Gemini 로컬 테스트
+├── docs/                  # 설계(PROJECT_PLAN), 배포(DEPLOY), 환경 셋업(SETUP_GUIDE)
+└── portfolio/             # 포트폴리오 자료 (발표 덱, 개선 사례 정리)
 ```
 
 ## 로컬 실행
@@ -124,9 +130,10 @@ popover 제목 옆 단일 "▶ 분석 실행" 버튼 클릭 → `ThreadPoolExecu
 
 ## 문서
 
-- [PROJECT_PLAN.md](PROJECT_PLAN.md) — 상세 설계, 분석 방법론, AI 컨셉, MVP 단계
-- [DEPLOY.md](DEPLOY.md) — Streamlit Community Cloud 배포 가이드 + 비용 통제
-- [SETUP_GUIDE.md](SETUP_GUIDE.md) — 초기 GCP 환경 셋업
+- [PROJECT_PLAN.md](docs/PROJECT_PLAN.md) — 상세 설계, 분석 방법론, AI 컨셉, MVP 단계
+- [DEPLOY.md](docs/DEPLOY.md) — Streamlit Community Cloud 배포 가이드 + 비용 통제
+- [SETUP_GUIDE.md](docs/SETUP_GUIDE.md) — 초기 GCP 환경 셋업
+- [리뷰 파이프라인 재설계](portfolio/review_pipeline_redesign.md) — 번역 의존 제거, 한국어 원문 전수 수집 (2026-12-11)
 
 ## 라이선스
 

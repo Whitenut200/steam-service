@@ -1,15 +1,17 @@
-"""초기 수집: games 테이블의 전체 게임 대상으로 뉴스 + 리뷰(번역, 요약) 일괄 수집
+"""초기 수집: games 테이블의 전체 게임 대상으로 뉴스 + 한국어 리뷰(요약 포함) 일괄 수집
+
+리뷰는 한국어만 (2026-12-11~, 번역 없음 — 원문을 review_text_ko 에 그대로 저장)
 
 사용법:
-  python first/run_initial_news_reviews.py
-  python first/run_initial_news_reviews.py --only news
-  python first/run_initial_news_reviews.py --only reviews
-  python first/run_initial_news_reviews.py --only reviews --start 2026-04-01 --end 2026-04-08
-  python first/run_initial_news_reviews.py --news-count 50 --max-reviews 200
+  python scripts/init/run_initial_news_reviews.py
+  python scripts/init/run_initial_news_reviews.py --only news
+  python scripts/init/run_initial_news_reviews.py --only reviews
+  python scripts/init/run_initial_news_reviews.py --only reviews --start 2026-04-01 --end 2026-04-08
+  python scripts/init/run_initial_news_reviews.py --news-count 50 --max-reviews 200
 """
 import sys
 import os
-_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, _root)
 sys.path.insert(0, os.path.join(_root, "cloud_functions"))
 
@@ -21,10 +23,9 @@ from utils.env import init_env
 init_env()
 
 from utils.bq_helpers import get_bq_client, insert_rows, get_all_app_ids, PROJECT_ID, DATASET
-from utils.translate import translate_to_ko
 from collectors.news import get_game_news
 from collectors.reviews import collect_reviews_since, get_review_summary
-from config.settings import KST
+from config.settings import KST, REVIEW_LANGUAGE
 
 
 def collect_all_news(client, app_ids: list[int], now_str: str, count: int = 30):
@@ -76,12 +77,15 @@ def collect_all_reviews(client, app_ids: list[int], now_str: str,
 
     for i, app_id in enumerate(app_ids):
         try:
-            reviews, _ = collect_reviews_since(app_id, since_timestamp=since_ts, max_reviews=max_reviews)
+            reviews, _ = collect_reviews_since(
+                app_id, since_timestamp=since_ts, max_reviews=max_reviews, language=REVIEW_LANGUAGE
+            )
             # end_date 지정 시 해당 날짜 이후 리뷰 제거
             if until_ts:
                 reviews = [r for r in reviews if r["timestamp_created"] < until_ts]
             for r in reviews:
                 r["collected_at"] = now_str
+                r["review_text_ko"] = r.get("review_text", "")
             all_reviews.extend(reviews)
 
             # 리뷰 요약 (API에서 별도 조회)
@@ -99,20 +103,6 @@ def collect_all_reviews(client, app_ids: list[int], now_str: str,
         time.sleep(0.5)
 
     print(f"  총 {len(all_reviews)}개 리뷰, {len(all_summaries)}개 요약")
-
-    # 번역 먼저 → review_text_ko 채운 후 한 번에 insert
-    if all_reviews:
-        print(f"\n=== 리뷰 번역: {len(all_reviews)}개 ===")
-        translated_count = 0
-        for i, r in enumerate(all_reviews):
-            ko = translate_to_ko(r.get("review_text", ""), r.get("language", ""))
-            r["review_text_ko"] = ko
-            if ko != r.get("review_text", ""):
-                translated_count += 1
-            if (i + 1) % 100 == 0:
-                print(f"  [{i+1}/{len(all_reviews)}] 번역 완료")
-            time.sleep(0.05)
-        print(f"  번역 완료: {translated_count}개 번역됨")
 
     insert_rows(client, "reviews", all_reviews)
     insert_rows(client, "review_summary", all_summaries)

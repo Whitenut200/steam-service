@@ -7,8 +7,9 @@ __pycache__/
 .env
 credentials.json
 cloud_functions/
+scripts/
+portfolio/
+docs/
 run_*.py
 test_*.py
-SETUP_GUIDE.md
-PROJECT_PLAN.md
 .git/

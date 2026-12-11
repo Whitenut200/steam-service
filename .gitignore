@@ -12,4 +12,9 @@ venv/
 # 분석/테스트 임시 파일
 _*.txt
 _*.json
+_*.toml
 output/
+
+# 로컬 전용 (BigQuery 내보내기 / 로컬 DB 이전 도구 — 비밀번호 포함)
+data/
+scripts/local/

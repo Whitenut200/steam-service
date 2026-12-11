@@ -1,12 +1,12 @@
 """게임 목록만 수집: 소유자순 상위 500개 → BigQuery games 테이블 적재
 
 사용법:
-  python first/run_games.py
-  python first/run_games.py --count 100
+  python scripts/init/run_games.py
+  python scripts/init/run_games.py --count 100
 """
 import sys
 import os
-_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, _root)
 sys.path.insert(0, os.path.join(_root, "cloud_functions"))
 

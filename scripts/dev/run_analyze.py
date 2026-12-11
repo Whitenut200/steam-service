@@ -2,14 +2,14 @@
 
 사용법:
   pip install kiwipiepy
-  python first/run_analyze.py
-  python first/run_analyze.py --app-id 1245620
-  python first/run_analyze.py --limit 500
+  python scripts/dev/run_analyze.py
+  python scripts/dev/run_analyze.py --app-id 1245620
+  python scripts/dev/run_analyze.py --limit 500
 """
 import sys
 import os
 
-_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, _root)
 sys.path.insert(0, os.path.join(_root, "cloud_functions"))
 
