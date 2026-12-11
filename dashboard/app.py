@@ -90,6 +90,16 @@ def _ai_card_html(title: str, body: str) -> str:
         f'word-break:keep-all; letter-spacing:0.01em;">{body}</div></div>'
     )
 
+# 텍스트 분석(카테고리·키워드) 영역 위에 띄우는 안내 — 2026-12-11 한국어 리뷰만 수집·분석
+KO_ONLY_NOTICE_HTML = (
+    '<div style="background:rgba(224,165,38,0.10); border-left:3px solid #e0a526; '
+    'border-radius:6px; padding:8px 12px; margin:4px 0 10px; color:#e6e6e6; font-size:13px;">'
+    '⚠ 텍스트 분석은 비용 &amp; 품질을 위해 <b>한국어 리뷰만</b> 사용합니다.'
+    '<div style="color:#aaa; font-size:12px; margin-top:2px;">'
+    '리뷰 수·플레이타임·언어 차트는 2026-12-11 이후 한국어 리뷰 기준 (이전 기간은 다른 언어 포함)</div></div>'
+)
+
+
 # ── 설정 ──────────────────────────────────────────────────
 PROJECT_ID = os.getenv("GCP_PROJECT_ID", "steam-service-492701")
 DATASET = os.getenv("BQ_DATASET", "steam_data")
@@ -357,6 +367,7 @@ def load_reviews_list(app_id: int, limit: int = 300, start_date: str = None,
                timestamp_created, playtime_forever
         FROM `{TABLE}.reviews`
         WHERE app_id = {app_id}
+          AND language = 'koreana'  -- 2026-12-11 이전 데이터엔 다른 언어가 섞여 있음
           AND review_text IS NOT NULL
           AND TRIM(review_text) != ''
           {range_clause}
@@ -391,6 +402,40 @@ def load_playtime_at_review_7d(app_id: int, days: int = None, start_date: str = 
         ORDER BY day
     """
     return get_client().query(query).to_dataframe()
+
+
+@st.cache_data(ttl=3600)
+def load_review_period_total(app_id: int, start_date: str, end_date: str):
+    """기간 [start, end] 의 Steam 전체 언어 리뷰 수 = 누적 스냅샷 차이.
+
+    review_summary 는 매일 01:00 KST 에 그 시점 누적을 쌓는다 → 수집일 d 스냅샷 = 작성일 d-1 까지 누적.
+    기간 리뷰 = 스냅샷(min(end+1, 최신)) − 스냅샷(start). 시작일 스냅샷이 없으면 None
+    (10/24~12/10 은 수집 공백이라 계산 불가). 반환 dict 의 covered_end = 실제로 포함된 마지막 작성일.
+    """
+    query = f"""
+        WITH snap AS (
+          SELECT DATE(collected_at, 'Asia/Seoul') AS d, total_reviews, total_positive
+          FROM `{TABLE}.review_summary`
+          WHERE app_id = {app_id}
+          QUALIFY ROW_NUMBER() OVER (PARTITION BY DATE(collected_at, 'Asia/Seoul')
+                                     ORDER BY collected_at DESC) = 1
+        ),
+        b AS (SELECT * FROM snap WHERE d = DATE '{start_date}'),
+        a AS (SELECT * FROM snap WHERE d <= DATE_ADD(DATE '{end_date}', INTERVAL 1 DAY)
+              ORDER BY d DESC LIMIT 1)
+        SELECT a.total_reviews - b.total_reviews AS total,
+               a.total_positive - b.total_positive AS positive,
+               DATE_SUB(a.d, INTERVAL 1 DAY) AS covered_end
+        FROM a, b
+        WHERE a.d > b.d
+    """
+    df = get_client().query(query).to_dataframe()
+    if df.empty or pd.isna(df.iloc[0]["total"]):
+        return None
+    r = df.iloc[0]
+    total = max(int(r["total"]), 0)  # 리뷰 삭제로 음수가 될 수 있음
+    return {"total": total, "positive": min(max(int(r["positive"]), 0), total),
+            "covered_end": str(r["covered_end"])}
 
 
 @st.cache_data(ttl=3600)
@@ -555,6 +600,22 @@ st.markdown("""
       div[data-baseweb="popover"] > div {
           background-color: #323E4D !important;
           border: none !important;
+      }
+      /* AI 분석 버튼 — 강조색으로 다른 버튼과 구분 (일반 버튼 규칙보다 선택자가 구체적이라 우선) */
+      .st-key-ai_btn [data-testid="stPopover"] button {
+          background-color: rgba(22, 178, 226, 0.12) !important;
+          border: 1px solid #16B2E2 !important;
+          color: #16B2E2 !important;
+          font-weight: 700 !important;
+      }
+      .st-key-ai_btn [data-testid="stPopover"] button:hover,
+      .st-key-ai_btn [data-testid="stPopover"] button:focus-visible {
+          background-color: #16B2E2 !important;
+          border-color: #16B2E2 !important;
+          color: #1B2838 !important;
+      }
+      .st-key-ai_btn [data-testid="stPopover"] button p {
+          font-weight: 700 !important;
       }
       /* AI 코멘트 popover 폭 확장 (스피너 한 줄 표시 + 카드 가독성) */
       div[data-testid="stPopoverBody"] {
@@ -726,11 +787,11 @@ else:  # Price & Players — 2-col로 우측 영역 안에서 카드+히트맵 s
 
 # ── 좌측: 게임 정보 (양쪽 탭 공통) ──────────────────────
 with col_left:
-    title_col, icon_col = st.columns([5, 1])
-    with title_col:
-        st.subheader(game_info["name"])
-    with icon_col:
-        with st.popover("🤖", use_container_width=False, help="AI 코멘트"):
+    st.subheader(game_info["name"])
+    # AI 버튼 — 아이콘만 있으면 버튼인지 안 보여서 문구 + 강조색, 제목 아래 전체 폭
+    # (.st-key-ai_btn 스타일은 상단 CSS)
+    with st.container(key="ai_btn"):
+        with st.popover("🤖 AI 분석", width="stretch", help="감성·세그먼트·변화 알림 AI 코멘트"):
             sections = [
                 ("① 감성·키워드 요약", f"ai_sentiment_{selected_app_id}", ai_comment_sentiment),
                 ("② 유저 세그먼트 시그널", f"ai_segment_{selected_app_id}", ai_comment_segment),
@@ -860,6 +921,7 @@ if tab == "Overview":
         # 카테고리별 레이더 차트 (긍정/부정 좌우 분리, 하위 카테고리 7축)
         st.subheader(" ")
         st.subheader("카테고리별 분석")
+        st.markdown(KO_ONLY_NOTICE_HTML, unsafe_allow_html=True)
         cat_df = (load_category_analysis(selected_app_id, start_date=rng_main[0], end_date=rng_main[1])
                   if rng_main else load_category_analysis(selected_app_id))
         if not cat_df.empty:
@@ -1132,19 +1194,23 @@ elif tab == "Reviews & Playtime":
 
     _period_label = "7일" if rng_detail else "최근 7일"
 
-    # 상단 카드 4개는 전체 누적 기준 (anchor 활성 시에만 해당 구간으로 좁힌다)
-    if rng_detail:
-        rs = load_review_summary_range(selected_app_id, rng_detail[0], rng_detail[1])
-        total, positive = rs["total"], rs["positive"]
-        score_desc = ""
+    # 통합 평가 카드 = Steam 누적 (전체 언어). 총 리뷰 카드 = 기간 리뷰 수 (전체 언어, 누적 스냅샷 차이)
+    # reviews 테이블은 2026-12-11부터 한국어만이라 기간 리뷰 수 계산에 쓰지 않는다
+    summary = load_review_summary(selected_app_id)
+    if summary is not None:
+        total = int(summary.get("total_reviews", 0))
+        positive = int(summary.get("total_positive", 0))
+        score_desc = summary.get("review_score_desc", "")
     else:
-        summary = load_review_summary(selected_app_id)
-        if summary is not None:
-            total = int(summary.get("total_reviews", 0))
-            positive = int(summary.get("total_positive", 0))
-            score_desc = summary.get("review_score_desc", "")
-        else:
-            total, positive, score_desc = 0, 0, ""
+        total, positive, score_desc = 0, 0, ""
+    period = load_review_period_total(selected_app_id, _win[0], _win[1])
+    if period is not None:
+        total_card_label = f"{_period_label} 리뷰 <span style='color:#666; font-size:11px;'>(전체 언어)</span>"
+        total_card_value = period["total"]
+    else:
+        # 시작일 스냅샷 없음 (12/11 이전 공백 또는 쌓이는 중) → 누적으로 대체하고 표시
+        total_card_label = "총 리뷰 <span style='color:#666; font-size:11px;'>(누적 · 기간 집계 데이터 없음)</span>"
+        total_card_value = total
     pos_pct = (positive / total * 100) if total > 0 else 0
     if score_desc:
         color, ko_desc = SCORE_COLORS.get(score_desc, ("#888", score_desc or "데이터 없음"))
@@ -1168,11 +1234,11 @@ elif tab == "Reviews & Playtime":
         # 카드 2개: 총 리뷰수 / 평가 (긍정 % 레이블 옆)
         st.markdown(f"""<div style="display:flex; gap:8px; height:110px;">
 <div style="flex:1; background:#323E4D; border-radius:20px; padding:20px; display:flex; flex-direction:column; justify-content:center;">
-<div style="color:#aaa; font-size:13px;">총 리뷰</div>
-<div style="color:#fff; font-size:24px; font-weight:bold; margin-top:8px;">{total:,}개</div>
+<div style="color:#aaa; font-size:13px;">{total_card_label}</div>
+<div style="color:#fff; font-size:24px; font-weight:bold; margin-top:8px;">{total_card_value:,}개</div>
 </div>
 <div style="flex:1; background:#323E4D; border-radius:20px; padding:20px; display:flex; flex-direction:column; justify-content:center;">
-<div style="color:#aaa; font-size:13px;">통합 평가</div>
+<div style="color:#aaa; font-size:13px;">통합 평가 <span style='color:#666; font-size:11px;'>(누적)</span></div>
 <div style="display:flex; align-items:baseline; gap:10px; margin-top:8px;">
 <span style="color:{color}; font-size:18px; font-weight:bold;">{ko_desc}</span>
 <span style="color:#fff; font-size:13px;">긍정 {pos_pct:.0f}%</span>
@@ -1337,7 +1403,8 @@ elif tab == "Reviews & Playtime":
         st.markdown(
             '<div style="height:40px;"></div>'
             '<div style="color:#fff; font-size:1.5rem; font-weight:bold; margin-bottom:8px;">'
-            f'{_kw_title} (추천 / 비추천)</div>',
+            f'{_kw_title} (추천 / 비추천)</div>'
+            + KO_ONLY_NOTICE_HTML,
             unsafe_allow_html=True,
         )
         pos_kw = load_keyword_analysis(selected_app_id, "positive", 20, start_date=_win[0], end_date=_win[1])
@@ -1387,15 +1454,11 @@ elif tab == "Reviews & Playtime":
         if reviews_df.empty:
             st.info("리뷰 데이터 없음")
         else:
-            f1, f2, f3, f4 = st.columns([1, 1, 1, 1])
+            # 한국어 리뷰만 수집하므로 언어 필터·번역/원문 선택 없음 (2026-12-11)
+            f1, f2 = st.columns([1, 1])
             with f1:
                 vote_filter = st.radio("추천 여부", ["전체", "추천", "비추천"], horizontal=True, key="vote_f")
             with f2:
-                lang_options = ["전체"] + sorted(reviews_df["language"].dropna().unique().tolist())
-                lang_filter = st.selectbox("언어", lang_options, key="lang_f")
-            with f3:
-                text_mode = st.radio("리뷰 표시", ["번역", "원문"], horizontal=True, key="text_f")
-            with f4:
                 sort_order = st.radio("정렬", ["최신순", "오래된순"], horizontal=True, key="sort_f")
 
             df = reviews_df.copy()
@@ -1403,8 +1466,6 @@ elif tab == "Reviews & Playtime":
                 df = df[df["voted_up"] == True]
             elif vote_filter == "비추천":
                 df = df[df["voted_up"] == False]
-            if lang_filter != "전체":
-                df = df[df["language"] == lang_filter]
             df = df.sort_values("timestamp_created", ascending=(sort_order == "오래된순"))
 
             rows_html = ""
@@ -1415,15 +1476,10 @@ elif tab == "Reviews & Playtime":
                     '<span style="color:#78a843;">추천</span>' if r["voted_up"]
                     else '<span style="color:#c0563f;">비추천</span>'
                 )
-                lang = r.get("language", "") or ""
                 ptime_min = int(r["playtime_forever"]) if pd.notna(r["playtime_forever"]) else 0
                 ptime = f"{ptime_min // 60}h"
 
-                raw_text = (
-                    r.get("review_text_ko") or r.get("review_text") or ""
-                    if text_mode == "번역"
-                    else r.get("review_text") or ""
-                )
+                raw_text = r.get("review_text") or ""
                 if len(raw_text) > 200:
                     raw_text = raw_text[:200] + "..."
                 text_safe = html.escape(raw_text)
@@ -1431,7 +1487,6 @@ elif tab == "Reviews & Playtime":
                 rows_html += (
                     f"<tr>"
                     f"<td style='white-space:nowrap;'>{date_str}</td>"
-                    f"<td style='white-space:nowrap;'>{lang}</td>"
                     f"<td style='white-space:nowrap;'>{vote}</td>"
                     f"<td style='white-space:nowrap;'>{ptime}</td>"
                     f"<td style='color:#ccc;'>{text_safe}</td>"
@@ -1439,13 +1494,13 @@ elif tab == "Reviews & Playtime":
                 )
 
             render_scrollable_table(
-                headers=[("날짜", 100), ("언어", 80), ("추천", 80), ("플레이", 80), ("리뷰", None)],
+                headers=[("날짜", 100), ("추천", 80), ("플레이", 80), ("리뷰", None)],
                 rows_html=rows_html,
                 height=500,
                 extra_style=" margin-top:8px;",
             )
 
-            st.caption(f"총 {len(df)}개 표시 (최근 300개 기준 필터)")
+            st.caption(f"한국어 리뷰 · 총 {len(df)}개 표시 (최근 300개 기준 필터)")
 
 else:
     # ══════════════════════════════════════════════════════
