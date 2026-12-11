@@ -56,8 +56,8 @@ Python 스크립트 → Steam API 호출 → 데이터 수신 → BigQuery에 �
 | **games** | 초기 1회 + 매일 | 초기: 소유자순 상위 500개 수집. 매일: 트렌딩 50개 중 DB에 없는 신규만 추가 |
 | **price_history** | 매일 | DB 전체 게임 가격 스냅샷 append |
 | **news** | 매일 | 전날 발행된 뉴스만 append (KST 기준) |
-| **reviews** | 매일 | 전날 작성된 리뷰만 append (KST 기준) |
-| **review_summary** | 매일 | 리뷰 수집 시 같이 갱신 (최신 통계, TRUNCATE 후 재삽입) |
+| **reviews** | 매일 | 전날 작성된 **한국어 리뷰 전부** append (KST 기준, 게임당 안전 상한 2,000건) — 2026-12-11 변경, 아래 참고 |
+| **review_summary** | 매일 | 리뷰 수집 시 같이 append (Steam 전체 언어 누적 통계, 일별 이력) |
 | **player_counts** | 3시간마다 | 현재 동시접속자 수 append (하루 8회) |
 
 ### 게임 목록 관리
@@ -68,10 +68,24 @@ Python 스크립트 → Steam API 호출 → 데이터 수신 → BigQuery에 �
 
 ### 일별 증분 수집 로직
 
-- **reviews**: `filter=recent` + `timestamp_created`로 KST 전날 리뷰만 필터링
+- **reviews**: GetAppReviews `date_range`(KST 전날) + `languages=['koreana']` 로 전날 한국어 리뷰만 받음. 원문을 `review_text_ko` 에 그대로 저장(번역 없음)
 - **news**: `date` 필드(unix timestamp)로 KST 전날 뉴스만 필터링
 - **price_history**: `snapshot_date`로 하루 1회 스냅샷 (할인 시작/종료 감지)
-- **review_summary**: 매일 TRUNCATE 후 최신 통계 재삽입 (게임당 1행)
+- **review_summary**: 매일 append (게임당 하루 1행, 전체 언어 기준)
+
+### 리뷰 수집 기준 변경 (2026-12-11)
+
+| | 이전 | 현재 |
+|---|---|---|
+| 수집 범위 | 게임당 전날 리뷰 **최신 100건, 전체 언어** | 게임당 전날 **한국어 리뷰 전부** (안전 상한 2,000) |
+| 번역 | 비한국어를 무료 Google 웹 번역으로 하루 최대 2,000건/회 × 5회 | 없음 (translate-daily 함수·스케줄러 삭제) |
+| 텍스트 분석 입력 | 번역문 + 한국어 원문 | 한국어 원문 |
+| review_summary | 전체 언어 누적 | 동일 (변경 없음) |
+
+- 배경: 무료 번역 경로가 2026-09-14부터 전면 차단(429) → 3개월간 비한국어 번역 0건, 분석은 사실상 잘린 한국어 표본만으로 돌고 있었음
+- 효과·비용 비교·트레이드오프: `portfolio/review_pipeline_redesign.md`
+- 과거 데이터: 리뷰 작성일 2026-10-05 ~ 12-10 한국어 리뷰를 `scripts/backfill/backfill_reviews_ko.py` 로 재수집, 날짜별 분석 재실행 (패치 영향 분석의 60일+7일 창을 채우는 범위)
+- 영향받는 지표: 언어 분포·언어별 긍정률(`segment_signals.get_language_gap`, `load_language_by_vote`)은 의미 없어져 정리 예정. 분석은 표본 확보를 위해 하루치 대신 최근 7일 합계로 전환 예정
 
 ---
 
@@ -83,8 +97,9 @@ Python 스크립트 → Steam API 호출 → 데이터 수신 → BigQuery에 �
 
 ### 2. 유저 리뷰
 - 리뷰 텍스트, 추천/비추천, 플레이 시간, 작성일
-- **소스**: Steam Reviews API (`appreviews`) — API 키 불필요 (공개)
-- **활용**: 키워드 분석, 감성 분석, AI 요약
+- **소스**: Steam `IUserReviewsService/GetAppReviews` (구 `/appreviews` 는 2026-10-22 종료) — API 키 불필요
+- **범위**: 한국어 리뷰만 (2026-12-11~). 그 이전 데이터는 전체 언어 최신 100건/게임이 섞여 있으므로 기간 비교 시 `language='koreana'` 로 필터
+- **활용**: 키워드 분석, 감성 분석, AI 요약 (Kiwi 로 원문 직접 분석)
 
 ### 3. 가격/할인 이력
 - Steam API에서 공식 제공하지 않음 → **매일 스냅샷으로 직접 구축**
@@ -304,7 +319,7 @@ analyses/
 | 스케줄링 | Cloud Scheduler | 크론잡으로 수집 트리거 |
 | 데이터 수집 | Cloud Functions (Python) | Steam API 호출 + BigQuery 직접 적재 |
 | 데이터 저장/분석 | BigQuery | 저장 + SQL 기반 분석 |
-| 번역 | Deep Translator (Google) | 리뷰 한국어 번역 (일 최대 8,000건) |
+| ~~번역~~ | ~~Deep Translator (Google)~~ | 2026-12-11 제거 — 한국어 리뷰만 수집해 번역 불필요 |
 | NLP | Kiwi (한국어 형태소 분석기) | 감성 분석 + 키워드 추출 |
 | 프로토타입 대시보드 | Streamlit | 현재 서비스 중인 분석 대시보드 |
 | 백엔드 (예정) | FastAPI | BigQuery 읽어서 API 서빙 |
@@ -337,6 +352,50 @@ Streamlit Dashboard (프로토타입)
 - Cloud Functions: 월 200만 호출 무료
 - BigQuery: 월 1TB 쿼리 무료 + 10GB 저장 무료
 - 신규 계정 $300 크레딧 (90일)
+
+### 캐싱 전략 (대시보드)
+
+Streamlit Cloud는 단일 프로세스에 다중 방문자를 받으므로, `@st.cache_data`는 모든 사용자에게 공유됨. AI 코멘트와 BQ 쿼리 비용을 자연 트래픽에서 거의 0으로 만드는 핵심 레이어.
+
+#### 1. `@st.cache_resource` — 프로세스 레벨 (영구)
+
+| 함수 | 목적 |
+|------|------|
+| `get_client()` | BigQuery 클라이언트 싱글톤 — 1회 생성 후 모든 쿼리 재사용 |
+
+#### 2. `@st.cache_data` — 키별 결과 캐시
+
+`(함수명, 인자)` 조합으로 키 생성. TTL 만료 또는 앱 재기동 전까지 유지.
+
+| TTL | 함수 | 이유 |
+|-----|------|------|
+| **3600s (1시간)** | `ai_comment_sentiment / segment / events` | Gemini 호출 비용 절감 — 게임별 분석이 시간 단위로 변할 일 없음 |
+| 3600s | `load_game_list`, `load_review_summary`, `load_news`, `load_price_history` | 정적/일별 갱신 데이터 |
+| 3600s | `load_keyword_analysis`, `load_category_analysis`, `load_avg_playtime`, `load_reviews_by_day`, ... | 일별 갱신 분석 결과 |
+| **600s (10분)** | `load_player_counts`, `load_player_heatmap`, `load_player_stats_range` | 동접은 3시간 단위 수집이라 짧은 TTL로 보수적 갱신 |
+
+#### 3. `st.session_state` — 브라우저 세션
+
+AI 코멘트 결과는 `ai_sentiment_{app_id}` 형태 키로 session_state에 별도 저장. popover 닫았다 열어도 결과 유지, 페이지 새로고침 시 초기화.
+
+#### 비용 시나리오 (AI 코멘트 기준)
+
+게임당 분석 1회 = ~$0.001 (BQ + Gemini 합계)
+
+| 시나리오 | 호출당 비용 |
+|----------|------------|
+| 첫 방문자가 게임 X 분석 | $0.001 (cache_data 적재) |
+| 같은 시간 내 다른 방문자도 게임 X 클릭 | $0 (cache_data 히트) |
+| 1시간 후 같은 게임 X 클릭 | $0.001 (TTL 만료, 재호출) |
+| 다른 게임 Y 클릭 | $0.001 (캐시 미스, 새 게임) |
+
+자연 트래픽(채용담당자 1~2명 클릭) 기준 **월 비용 < $1**. 시간당 다른 게임 100개씩 누가 마구 누르면 ~$0.10/시간 수준.
+
+#### 추가 절감 옵션 (필요시)
+
+- AI 코멘트 TTL 3600 → 86400 (24시간): 게임별 일 단위 변동성 감안하면 충분
+- 동접 TTL 600 → 1800 (30분): 데이터 갱신 주기와 정합
+- Pre-compute 모드: 매일 1회 Top 30 게임 AI 코멘트 미리 계산 → BQ 저장. 사용자는 캐시만 본 → 호출 비용 0
 
 ---
 
