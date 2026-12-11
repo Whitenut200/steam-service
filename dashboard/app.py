@@ -93,9 +93,9 @@ def _ai_card_html(title: str, body: str) -> str:
 # 텍스트 분석(카테고리·키워드) 영역 위에 띄우는 안내 — 2026-12-11 한국어 리뷰만 수집·분석
 KO_ONLY_NOTICE_HTML = (
     '<div style="background:rgba(224,165,38,0.10); border-left:3px solid #e0a526; '
-    'border-radius:6px; padding:8px 12px; margin:4px 0 10px; color:#e6e6e6; font-size:13px;">'
+    'border-radius:6px; padding:10px 14px; margin:2px 0 0; color:#e6e6e6; font-size:15px;">'
     '⚠ 텍스트 분석(카테고리·키워드)과 리뷰 목록은 비용 &amp; 품질을 위해 <b>한국어 리뷰만</b> 사용합니다.'
-    '<span style="color:#aaa; font-size:12px; margin-left:8px;">'
+    '<span style="color:#b5b5b5; font-size:14px; margin-left:10px;">'
     '리뷰 수·평가·플레이타임·추천/비추천은 전체 언어 기준입니다.</span></div>'
 )
 
@@ -737,8 +737,12 @@ if anchor_date is not None:
             st.session_state["anchor_title"] = None
             st.rerun()
 
-# 데이터 기준 안내 — 게임 검색과 본문 사이 (전 탭 공통)
-st.markdown(KO_ONLY_NOTICE_HTML, unsafe_allow_html=True)
+# 데이터 기준 안내 — 게임 검색과 본문 사이 (전 탭 공통). 구분선도 여기서 얇게 (st.divider 는 여백이 큼)
+st.markdown(
+    KO_ONLY_NOTICE_HTML
+    + '<hr style="margin:12px 0 0; border:none; border-top:1px solid rgba(250,250,250,0.15);">',
+    unsafe_allow_html=True,
+)
 
 # Overview/Reviews&Playtime은 7일 창, Price&Players는 14일 창 (anchor 활성 시)
 # "패치 날짜 포함 N일" 의미 → anchor_date ~ anchor_date + (N-1) (inclusive)
@@ -750,7 +754,6 @@ def anchor_range(window_days: int):
     end = pd.to_datetime(anchor_date) + pd.Timedelta(days=window_days - 1)
     return (str(anchor_date), end.strftime("%Y-%m-%d"))
 
-st.divider()
 
 # ── 평가 색상 매핑 (양쪽 탭 공통) ─────────────────────────
 SCORE_COLORS = {
