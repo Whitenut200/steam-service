@@ -21,6 +21,9 @@ MIN_SALE_DISCOUNT = 10           # %, 이 이하면 세일로 안 침
 ANOMALY_Z = 2.0                  # |z| 이상 이상치
 SURGE_RATIO = 2.0                # 키워드 급증 배수
 MIN_BASELINE_DAYS = 7            # baseline 동접 최소 일수
+# "평소" 기준 기간 — ③ 변화 알림 전 항목 공통 (2026-12-11 통일. 이전엔 동접 이상치 30일, 키워드 급증 4주)
+BASELINE_WINDOW_DAYS = 60        # 최근 60일 (어제까지, 오늘은 미완이라 제외)
+RECENT_DAYS = 7                  # 이상치·급증을 보는 최근 구간 — 평소 = 나머지 53일
 
 # 유의성 라벨 — 두 변형 (동접용/추천률용). 변경 시 SECTION3_PROMPT 본문도 동시에 갱신해야 함.
 Z_LABELS = ("뚜렷한_증가", "약한_증가", "평소_변동_범위", "약한_감소", "뚜렷한_감소")
@@ -101,7 +104,7 @@ def get_patch_impact(client, app_id: int) -> dict | None:
         SELECT TIMESTAMP_SECONDS(date) AS event_ts, title
         FROM `{TABLE}.news`
         WHERE app_id = {app_id}
-          AND TIMESTAMP_SECONDS(date) >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 60 DAY)
+          AND TIMESTAMP_SECONDS(date) >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL {BASELINE_WINDOW_DAYS} DAY)
         ORDER BY date DESC
         LIMIT 1
     """
@@ -136,8 +139,9 @@ def get_patch_impact(client, app_id: int) -> dict | None:
             AVG(player_count) AS avg_players
           FROM `{TABLE}.player_counts`
           WHERE app_id = {app_id}
-            AND TIMESTAMP(collected_at)
-                >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 60 DAY)
+            AND DATE(TIMESTAMP(collected_at), "Asia/Seoul")
+                >= DATE_SUB(CURRENT_DATE("Asia/Seoul"), INTERVAL {BASELINE_WINDOW_DAYS} DAY)
+            AND DATE(TIMESTAMP(collected_at), "Asia/Seoul") < CURRENT_DATE("Asia/Seoul")
           GROUP BY d
         )
         SELECT
@@ -218,7 +222,7 @@ def get_sale_impact(client, app_id: int) -> dict | None:
         SELECT snapshot_date, discount_percent
         FROM `{TABLE}.price_history`
         WHERE app_id = {app_id}
-          AND snapshot_date >= DATE_SUB(CURRENT_DATE("Asia/Seoul"), INTERVAL 60 DAY)
+          AND snapshot_date >= DATE_SUB(CURRENT_DATE("Asia/Seoul"), INTERVAL {BASELINE_WINDOW_DAYS} DAY)
         ORDER BY snapshot_date
     """
     rows = list(client.query(sale_q).result())
@@ -248,8 +252,9 @@ def get_sale_impact(client, app_id: int) -> dict | None:
             AVG(player_count) AS avg_players
           FROM `{TABLE}.player_counts`
           WHERE app_id = {app_id}
-            AND TIMESTAMP(collected_at)
-                >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 60 DAY)
+            AND DATE(TIMESTAMP(collected_at), "Asia/Seoul")
+                >= DATE_SUB(CURRENT_DATE("Asia/Seoul"), INTERVAL {BASELINE_WINDOW_DAYS} DAY)
+            AND DATE(TIMESTAMP(collected_at), "Asia/Seoul") < CURRENT_DATE("Asia/Seoul")
           GROUP BY d
         )
         SELECT
@@ -301,26 +306,31 @@ def get_sale_impact(client, app_id: int) -> dict | None:
 # ── 항목 8: 부정 키워드 급증 ──────────────────────────────
 
 def get_keyword_surge(client, app_id: int) -> dict | None:
-    """최근 1주(가장 최근 collected_date 기준) vs 직전 4주 평균 — 부정 키워드 surge 감지."""
+    """최근 7일(가장 최근 collected_date 기준) vs 평소(그 전 53일, 60일 창) 주평균 — 부정 키워드 surge 감지."""
     q = f"""
         WITH kw AS (
           SELECT collected_date, keyword, count
           FROM `{TABLE}.keyword_analysis`
           WHERE app_id = {app_id}
             AND polarity = 'negative'
-            AND collected_date >= DATE_SUB(CURRENT_DATE("Asia/Seoul"), INTERVAL 40 DAY)
+            AND collected_date >= DATE_SUB(CURRENT_DATE("Asia/Seoul"), INTERVAL {BASELINE_WINDOW_DAYS + 7} DAY)
         ),
-        max_d AS (SELECT MAX(collected_date) AS d FROM kw)
+        max_d AS (SELECT MAX(collected_date) AS d FROM kw),
+        -- 평소 일수 = 이 게임에 부정 키워드 분석이 있는 날 수 (키워드별로 세면 그 단어가 나온 날만 세어
+        -- 평소 빈도가 부풀려짐 — 53일 중 2번 나온 단어가 "주 7회"로 잡혀 급증이 감지되지 않던 버그)
+        prior_days AS (
+          SELECT COUNT(DISTINCT collected_date) AS n FROM kw
+          WHERE collected_date < DATE_SUB((SELECT d FROM max_d), INTERVAL {RECENT_DAYS - 1} DAY)
+            AND collected_date >= DATE_SUB((SELECT d FROM max_d), INTERVAL {BASELINE_WINDOW_DAYS - 1} DAY)
+        )
         SELECT
           keyword,
-          SUM(CASE WHEN collected_date >= DATE_SUB((SELECT d FROM max_d), INTERVAL 6 DAY)
+          SUM(CASE WHEN collected_date >= DATE_SUB((SELECT d FROM max_d), INTERVAL {RECENT_DAYS - 1} DAY)
                    THEN count ELSE 0 END) AS recent_cnt,
-          SUM(CASE WHEN collected_date < DATE_SUB((SELECT d FROM max_d), INTERVAL 6 DAY)
-                    AND collected_date >= DATE_SUB((SELECT d FROM max_d), INTERVAL 34 DAY)
+          SUM(CASE WHEN collected_date < DATE_SUB((SELECT d FROM max_d), INTERVAL {RECENT_DAYS - 1} DAY)
+                    AND collected_date >= DATE_SUB((SELECT d FROM max_d), INTERVAL {BASELINE_WINDOW_DAYS - 1} DAY)
                    THEN count ELSE 0 END) AS prior_cnt,
-          COUNT(DISTINCT CASE WHEN collected_date < DATE_SUB((SELECT d FROM max_d), INTERVAL 6 DAY)
-                              AND collected_date >= DATE_SUB((SELECT d FROM max_d), INTERVAL 34 DAY)
-                              THEN collected_date END) AS prior_days
+          (SELECT n FROM prior_days) AS prior_days
         FROM kw
         GROUP BY keyword
     """
@@ -358,20 +368,22 @@ def get_keyword_surge(client, app_id: int) -> dict | None:
 # ── 항목 9: 동접 z-score 이상치 ───────────────────────────
 
 def get_player_anomaly(client, app_id: int) -> dict | None:
-    """최근 30일 일별 동접 평균 → 처음 21일 baseline → 최근 7일 z-score 이상치 탐지."""
+    """최근 60일(어제까지) 일별 동접 평균 → 앞 53일 baseline(평소) → 최근 7일 z-score 이상치 탐지."""
     q = f"""
         SELECT DATE(TIMESTAMP(collected_at), "Asia/Seoul") AS d,
                ROUND(AVG(player_count), 0) AS avg_players
         FROM `{TABLE}.player_counts`
         WHERE app_id = {app_id}
-          AND TIMESTAMP(collected_at) >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 30 DAY)
+          AND DATE(TIMESTAMP(collected_at), "Asia/Seoul")
+              >= DATE_SUB(CURRENT_DATE("Asia/Seoul"), INTERVAL {BASELINE_WINDOW_DAYS} DAY)
+          AND DATE(TIMESTAMP(collected_at), "Asia/Seoul") < CURRENT_DATE("Asia/Seoul")  -- 오늘은 미완
         GROUP BY d ORDER BY d
     """
     rows = list(client.query(q).result())
     if len(rows) < 14:
         return None
-    baseline = [float(r.avg_players) for r in rows[:-7]]
-    recent = rows[-7:]
+    baseline = [float(r.avg_players) for r in rows[:-RECENT_DAYS]]
+    recent = rows[-RECENT_DAYS:]
     if stdev(baseline) == 0:
         return None
     mu, sd = mean(baseline), stdev(baseline)
@@ -381,7 +393,7 @@ def get_player_anomaly(client, app_id: int) -> dict | None:
         z = (float(r.avg_players) - mu) / sd
         if abs(z) >= ANOMALY_Z:
             wd = r.d.weekday()
-            same_wd = [float(b.avg_players) for b in rows[:-7] if b.d.weekday() == wd]
+            same_wd = [float(b.avg_players) for b in rows[:-RECENT_DAYS] if b.d.weekday() == wd]
             same_wd_avg = mean(same_wd) if same_wd else None
             anomalies.append({
                 "date": r.d.isoformat(),

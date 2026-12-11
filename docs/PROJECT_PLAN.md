@@ -227,8 +227,8 @@ analyses/
 |---|------|--------|------|
 | 6 | 패치 임팩트 | `news` + `reviews` + `player_counts` | 최근 60일 내 뉴스 1건 = 이벤트. ±7일 윈도. **추천률은 두 비율 z-test (pooled SE), 동접은 비-패치 baseline z-score** |
 | 7 | 세일 효과 | `price_history` + `player_counts` | 최근 연속 할인 윈도(`discount_percent ≥ 10%`). **세일 중 일별 평균 vs 비-세일 baseline z-score** |
-| 8 | 부정 키워드 급증 | `keyword_analysis` (시계열) | 최근 1주 vs 직전 4주 평균. **급증=ratio≥2배**, **신규=직전엔 0회** |
-| 9 | 동접 z-score 이상치 | `player_counts` + `news` + `price_history` | 30일 baseline μ/σ → 최근 7일 z 계산. **\|z\|≥2 일자**에 ±2일 뉴스/할인 cross-ref |
+| 8 | 부정 키워드 급증 | `keyword_analysis` (시계열) | 최근 7일 vs 평소(직전 53일, 60일 창) 주평균. **급증=ratio≥2배**, **신규=직전엔 0회** |
+| 9 | 동접 z-score 이상치 | `player_counts` + `news` + `price_history` | 60일 창(어제까지) 중 앞 53일 baseline μ/σ → 최근 7일 z 계산. **\|z\|≥2 일자**에 ±2일 뉴스/할인 cross-ref |
 
 ### 통계적 유의성 적용
 
@@ -457,7 +457,7 @@ AI 코멘트 결과는 `ai_sentiment_{app_id}` 형태 키로 session_state에 �
   - Gemini 연결, Streamlit popover 단일 트리거 + 병렬 실행 + 세션 캐시
 - **Phase 4-2 — 차별화/변화 감지**
   - ① TF-IDF 차별화 키워드 (전체 / 같은 장르 두 코퍼스)
-  - ③ 부정 키워드 급증 (이번주 vs 4주 평균), 동접 z-score 이상치 + cross-ref
+  - ③ 부정 키워드 급증 (최근 7일 vs 평소 53일), 동접 z-score 이상치 + cross-ref
 - **Phase 4-3 — 인과 임팩트**
   - ③ 패치 임팩트 — 추천률 두 비율 z-test, 동접 baseline z-score
   - ③ 세일 효과 — 비-세일 baseline z-score
