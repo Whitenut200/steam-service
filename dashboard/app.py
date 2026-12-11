@@ -737,10 +737,10 @@ if anchor_date is not None:
             st.session_state["anchor_title"] = None
             st.rerun()
 
-# 데이터 기준 안내 — 게임 검색과 본문 사이 (전 탭 공통). 구분선도 여기서 얇게 (st.divider 는 여백이 큼)
+# 데이터 기준 안내 — 게임 검색과 본문 사이 (전 탭 공통). 구분선 없이 아래 여백만
+# (st.divider 를 쓰던 때 간격의 절반 정도)
 st.markdown(
-    KO_ONLY_NOTICE_HTML
-    + '<hr style="margin:12px 0 0; border:none; border-top:1px solid rgba(250,250,250,0.15);">',
+    KO_ONLY_NOTICE_HTML + '<div style="height:24px;"></div>',
     unsafe_allow_html=True,
 )
 
