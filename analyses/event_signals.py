@@ -123,6 +123,7 @@ def get_patch_impact(client, app_id: int) -> dict | None:
             COUNTIF(voted_up) AS pos
         FROM `{TABLE}.reviews`
         WHERE app_id = {app_id}
+          AND language IN ('koreana', 'korean')  -- 리뷰 원문 통계는 한국어 기준
           AND TIMESTAMP_SECONDS(timestamp_created)
               BETWEEN TIMESTAMP_SUB(TIMESTAMP('{event_ts.isoformat()}'), INTERVAL 7 DAY)
                   AND TIMESTAMP_ADD(TIMESTAMP('{event_ts.isoformat()}'), INTERVAL 7 DAY)

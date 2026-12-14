@@ -90,13 +90,13 @@ def _ai_card_html(title: str, body: str) -> str:
         f'word-break:keep-all; letter-spacing:0.01em;">{body}</div></div>'
     )
 
-# 텍스트 분석(카테고리·키워드) 영역 위에 띄우는 안내 — 2026-12-11 한국어 리뷰만 수집·분석
+# 텍스트 분석(카테고리·키워드) 영역 위에 띄우는 안내 — 2026-12-14~ 리뷰 원문은 한국어만 수집
 KO_ONLY_NOTICE_HTML = (
     '<div style="background:rgba(224,165,38,0.10); border-left:3px solid #e0a526; '
     'border-radius:6px; padding:10px 14px; margin:2px 0 0; color:#e6e6e6; font-size:15px;">'
-    '⚠ 텍스트 분석(카테고리·키워드)과 리뷰 목록은 비용 &amp; 품질을 위해 <b>한국어 리뷰만</b> 사용합니다.'
+    '⚠ 텍스트 분석(카테고리·키워드)·리뷰 목록·플레이타임은 <b>한국어 리뷰만</b> 사용합니다.'
     '<span style="color:#b5b5b5; font-size:14px; margin-left:10px;">'
-    '리뷰 수·평가·플레이타임·추천/비추천은 전체 언어 기준입니다.</span></div>'
+    '리뷰 수·추천/비추천 수·평가는 Steam 전체 언어 기준입니다.</span></div>'
 )
 
 
@@ -141,7 +141,7 @@ def ai_comment_sentiment(app_id: int) -> str:
 def ai_comment_segment(app_id: int) -> str:
     """AI 코멘트 섹션 ② — 유저 세그먼트 시그널 (BQ → Gemini 자연어)"""
     signals = get_segment_signals(get_client(), app_id)
-    if not signals.get("플레이타임_코호트") and not signals.get("언어_갭"):
+    if not signals.get("플레이타임_코호트"):
         return "<i style='color:#666;'>세그먼트 분석을 위한 리뷰 표본이 부족합니다.</i>"
     text = narrate_segment(signals)
     return _highlight_text(text).replace("\n", "<br>")
@@ -301,12 +301,13 @@ def load_news(app_id: int, limit: int = 20):
 
 @st.cache_data(ttl=3600)
 def load_avg_playtime(app_id: int, start_date: str = None, end_date: str = None):
-    """리뷰 작성자 기준 평균 플레이타임 (분 → 시간). 옵션: 작성 날짜 범위."""
+    """한국어 리뷰 작성자 기준 평균 플레이타임 (분 → 시간). 옵션: 작성 날짜 범위."""
     range_clause = review_date_range_clause(start_date, end_date)
     query = f"""
         SELECT AVG(playtime_forever) as avg_min
         FROM `{TABLE}.reviews`
         WHERE app_id = {app_id} AND playtime_forever > 0
+          AND language IN ('koreana', 'korean')  -- 리뷰 원문 통계는 한국어 리뷰 기준
           {range_clause}
     """
     df = get_client().query(query).to_dataframe()
@@ -317,12 +318,13 @@ def load_avg_playtime(app_id: int, start_date: str = None, end_date: str = None)
 
 @st.cache_data(ttl=3600)
 def load_min_max_playtime(app_id: int, start_date: str = None, end_date: str = None):
-    """리뷰 작성자 기준 최저/최고 플레이타임 (분 → 시간). 옵션: 작성 날짜 범위."""
+    """한국어 리뷰 작성자 기준 최저/최고 플레이타임 (분 → 시간). 옵션: 작성 날짜 범위."""
     range_clause = review_date_range_clause(start_date, end_date)
     query = f"""
         SELECT MIN(playtime_forever) as min_min, MAX(playtime_forever) as max_min
         FROM `{TABLE}.reviews`
         WHERE app_id = {app_id} AND playtime_forever > 0
+          AND language IN ('koreana', 'korean')  -- 리뷰 원문 통계는 한국어 리뷰 기준
           {range_clause}
     """
     df = get_client().query(query).to_dataframe()
@@ -333,25 +335,34 @@ def load_min_max_playtime(app_id: int, start_date: str = None, end_date: str = N
 
 @st.cache_data(ttl=3600)
 def load_reviews_by_day(app_id: int, days: int = None, start_date: str = None, end_date: str = None):
-    """일별 리뷰 수 + 추천/비추천 (KST). days 또는 date range."""
+    """일별 리뷰 수 + 추천/비추천 (Steam 전체 언어, KST). days 또는 date range.
+
+    reviews 테이블은 2026-12-14부터 한국어만이라, review_summary 누적 스냅샷의 하루 차이로 센다.
+    수집일 d 스냅샷 = 작성일 d-1 까지 누적 → 작성일 day = 스냅샷(day+1) − 스냅샷(day).
+    스냅샷이 빠진 날(10/24~12/10 수집 공백 등)은 행이 없다.
+    """
     if start_date and end_date:
-        range_clause = (
-            f"AND DATE(TIMESTAMP_SECONDS(timestamp_created), 'Asia/Seoul') "
-            f"BETWEEN DATE '{start_date}' AND DATE '{end_date}'"
-        )
+        range_clause = f"AND day BETWEEN DATE '{start_date}' AND DATE '{end_date}'"
     else:
         d = days if days is not None else 7
-        range_clause = f"AND TIMESTAMP_SECONDS(timestamp_created) >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL {d} DAY)"
+        range_clause = f"AND day >= DATE_SUB(CURRENT_DATE('Asia/Seoul'), INTERVAL {d} DAY)"
     query = f"""
-        SELECT
-            DATE(TIMESTAMP_SECONDS(timestamp_created), "Asia/Seoul") as day,
-            COUNT(*) as cnt,
-            COUNTIF(voted_up = TRUE) as positive,
-            COUNTIF(voted_up = FALSE) as negative
-        FROM `{TABLE}.reviews`
-        WHERE app_id = {app_id}
-          {range_clause}
-        GROUP BY day
+        WITH snap AS (
+          SELECT DATE(collected_at, 'Asia/Seoul') AS d, total_reviews, total_positive
+          FROM `{TABLE}.review_summary`
+          WHERE app_id = {app_id}
+          QUALIFY ROW_NUMBER() OVER (PARTITION BY DATE(collected_at, 'Asia/Seoul')
+                                     ORDER BY collected_at DESC) = 1
+        ),
+        diff AS (
+          SELECT DATE_SUB(a.d, INTERVAL 1 DAY) AS day,
+                 GREATEST(a.total_reviews - b.total_reviews, 0) AS cnt,
+                 GREATEST(a.total_positive - b.total_positive, 0) AS positive
+          FROM snap a JOIN snap b ON b.d = DATE_SUB(a.d, INTERVAL 1 DAY)
+        )
+        SELECT day, cnt, LEAST(positive, cnt) AS positive, cnt - LEAST(positive, cnt) AS negative
+        FROM diff
+        WHERE TRUE {range_clause}
         ORDER BY day
     """
     return get_client().query(query).to_dataframe()
@@ -379,7 +390,7 @@ def load_reviews_list(app_id: int, limit: int = 300, start_date: str = None,
 
 @st.cache_data(ttl=3600)
 def load_playtime_at_review_7d(app_id: int, days: int = None, start_date: str = None, end_date: str = None):
-    """일별 평균 playtime_at_review (추천/비추천 분리, 시간 단위). days 또는 date range."""
+    """한국어 리뷰의 일별 평균 playtime_at_review (추천/비추천 분리, 시간 단위). days 또는 date range."""
     if start_date and end_date:
         range_clause = (
             f"AND DATE(TIMESTAMP_SECONDS(timestamp_created), 'Asia/Seoul') "
@@ -398,6 +409,7 @@ def load_playtime_at_review_7d(app_id: int, days: int = None, start_date: str = 
         WHERE app_id = {app_id}
           {range_clause}
           AND playtime_at_review > 0
+          AND language IN ('koreana', 'korean')  -- 리뷰 원문 통계는 한국어 리뷰 기준
         GROUP BY day, voted_up
         ORDER BY day
     """
@@ -440,27 +452,13 @@ def load_review_period_total(app_id: int, start_date: str, end_date: str):
 
 @st.cache_data(ttl=3600)
 def load_review_summary_range(app_id: int, start_date: str, end_date: str):
-    """anchor 모드용: 리뷰 테이블에서 직접 집계 (review_summary는 스냅샷이라 사용 불가).
-    반환: dict with total, positive, negative, score_desc (None)"""
-    query = f"""
-        SELECT
-          COUNT(*) AS total,
-          COUNTIF(voted_up = TRUE) AS positive,
-          COUNTIF(voted_up = FALSE) AS negative
-        FROM `{TABLE}.reviews`
-        WHERE app_id = {app_id}
-          AND DATE(TIMESTAMP_SECONDS(timestamp_created), 'Asia/Seoul')
-              BETWEEN DATE '{start_date}' AND DATE '{end_date}'
-    """
-    df = get_client().query(query).to_dataframe()
-    if df.empty:
-        return {"total": 0, "positive": 0, "negative": 0}
-    r = df.iloc[0]
-    return {
-        "total": int(r["total"] or 0),
-        "positive": int(r["positive"] or 0),
-        "negative": int(r["negative"] or 0),
-    }
+    """anchor 모드용: 기간 [start, end] 리뷰 수 (Steam 전체 언어) = review_summary 스냅샷 차이.
+    반환: dict with total, positive, negative. 스냅샷이 없어 계산 못 하면 None."""
+    period = load_review_period_total(app_id, start_date, end_date)
+    if period is None:
+        return None
+    return {"total": period["total"], "positive": period["positive"],
+            "negative": period["total"] - period["positive"]}
 
 
 @st.cache_data(ttl=3600)
@@ -850,10 +848,12 @@ if tab == "Overview":
     with col_mid:
         st.markdown('<div style="margin-top:60px;"></div>', unsafe_allow_html=True)
 
-        # anchor 시: reviews 테이블에서 범위 집계. 아니면: review_summary 스냅샷 사용
+        # anchor 시: review_summary 스냅샷 차이로 범위 집계. 아니면: 최신 스냅샷(누적) 사용
         rng_main = anchor_range(7)
         if rng_main:
             rs = load_review_summary_range(selected_app_id, rng_main[0], rng_main[1])
+            if rs is None:  # 패치 전후 스냅샷 없음 (수집 공백) → 0 으로 두어 '데이터 없음' 처리
+                rs = {"total": 0, "positive": 0, "negative": 0}
             total, positive, negative = rs["total"], rs["positive"], rs["negative"]
             score_desc = ""  # anchor 모드엔 통합 평가 없음
             total_label_suffix = f"<span style='color:#666; font-size:11px;'> (패치+7일)</span>"
@@ -1182,7 +1182,7 @@ elif tab == "Reviews & Playtime":
     _period_label = "7일" if rng_detail else "최근 7일"
 
     # 통합 평가 카드 = Steam 누적 (전체 언어). 총 리뷰 카드 = 기간 리뷰 수 (전체 언어, 누적 스냅샷 차이)
-    # reviews 테이블은 2026-12-11부터 한국어만이라 기간 리뷰 수 계산에 쓰지 않는다
+    # reviews 테이블은 2026-12-14부터 한국어만이라 기간 리뷰 수 계산에 쓰지 않는다
     summary = load_review_summary(selected_app_id)
     if summary is not None:
         total = int(summary.get("total_reviews", 0))
@@ -1234,7 +1234,7 @@ elif tab == "Reviews & Playtime":
 </div>""", unsafe_allow_html=True)
 
         # 중간1 좌: 7일 평균 playtime_at_review (추천/비추천 라인)
-        _pt_title = f"{_period_label} 평균 플레이 타임"
+        _pt_title = f"{_period_label} 평균 플레이 타임 (한국어 리뷰)"
         render_title_with_legend(
             _pt_title,
             [("추천", "#78a843"), ("비추천", "#c0563f")],
@@ -1266,7 +1266,7 @@ elif tab == "Reviews & Playtime":
             st.info("최근 7일 playtime_at_review 데이터 없음")
 
         # 중간2 좌: 리뷰수 stacked bar (추천/비추천)
-        _rv_title = f"{_period_label} 리뷰수"
+        _rv_title = f"{_period_label} 리뷰수 (전체 언어)"
         render_title_with_legend(
             _rv_title,
             [("추천", "#78a843"), ("비추천", "#c0563f")],
@@ -1370,11 +1370,11 @@ elif tab == "Reviews & Playtime":
         # 카드 2개: 평균 플레이타임 / 최저·최고 플레이타임
         st.markdown(f"""<div style="display:flex; gap:8px; height:110px;">
 <div style="flex:1; background:#323E4D; border-radius:20px; padding:20px; display:flex; flex-direction:column; justify-content:center;">
-<div style="color:#aaa; font-size:13px;">평균 플레이타임</div>
+<div style="color:#aaa; font-size:13px;">평균 플레이타임 <span style='color:#666; font-size:11px;'>(한국어 리뷰)</span></div>
 <div style="color:#fff; font-size:24px; font-weight:bold; margin-top:8px;">{avg_hours:,}시간</div>
 </div>
 <div style="flex:1; background:#323E4D; border-radius:20px; padding:20px; display:flex; flex-direction:column; justify-content:center;">
-<div style="color:#aaa; font-size:13px;">최저 · 최고 플레이타임</div>
+<div style="color:#aaa; font-size:13px;">최저 · 최고 플레이타임 <span style='color:#666; font-size:11px;'>(한국어 리뷰)</span></div>
 <div style="color:#fff; font-size:20px; font-weight:bold; margin-top:8px;">{min_hours:,} ~ {max_hours:,}<span style="font-size:14px; font-weight:normal; color:#aaa;"> 시간</span></div>
 </div>
 </div>""", unsafe_allow_html=True)

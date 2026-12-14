@@ -1,7 +1,7 @@
 """유저 세그먼트 시그널 (AI 코멘트 섹션 ②)
 
-- 항목 4: 플레이타임 코호트별 추천률 — 진입장벽/이탈 시그널
-- 항목 5: 언어별 추천률 갭 — 현지화/시장진입 시그널
+- 항목 4: 플레이타임 코호트별 추천률 — 진입장벽/이탈 시그널 (한국어 리뷰 기준)
+- 항목 5(언어별 추천률 갭)는 2026-12-14 삭제 — 리뷰 원문을 한국어만 수집해 언어 비교 불가
 """
 from __future__ import annotations
 import os
@@ -11,8 +11,6 @@ DATASET = os.getenv("BQ_DATASET", "steam_data")
 TABLE = f"{PROJECT_ID}.{DATASET}"
 
 MIN_COHORT_N = 30
-MIN_LANG_N = 30
-TOP_LANGS = 5
 
 
 def get_playtime_cohorts(client, app_id: int) -> dict | None:
@@ -36,6 +34,7 @@ def get_playtime_cohorts(client, app_id: int) -> dict | None:
                 voted_up
             FROM `{TABLE}.reviews`
             WHERE app_id = {app_id} AND playtime_at_review IS NOT NULL
+              AND language IN ('koreana', 'korean')  -- 리뷰 원문 통계는 한국어 기준
         )
         SELECT
             bucket,
@@ -65,56 +64,8 @@ def get_playtime_cohorts(client, app_id: int) -> dict | None:
     }
 
 
-def get_language_gap(client, app_id: int) -> dict | None:
-    """언어별 추천률 갭. Top N 언어 중 샘플 충분한 것만.
-
-    Returns:
-        {
-            "언어별": [{"language": "english", "n": 1052, "pos_ratio": 85.2}, ...],
-            "전체_pos_ratio": 84.5,
-            "최고": {"language": "brazilian", "pos_ratio": 95.4},
-            "최저": {"language": "schinese", "pos_ratio": 74.1},
-            "갭_pp": 21.3,  # 최고 - 최저
-        } 또는 None
-    """
-    query = f"""
-        SELECT
-            language,
-            COUNT(*) AS n,
-            ROUND(COUNTIF(voted_up) / COUNT(*) * 100, 1) AS pos_ratio
-        FROM `{TABLE}.reviews`
-        WHERE app_id = {app_id} AND language IS NOT NULL
-        GROUP BY language
-        HAVING n >= {MIN_LANG_N}
-        ORDER BY n DESC
-        LIMIT {TOP_LANGS}
-    """
-    rows = list(client.query(query).result())
-    if len(rows) < 2:
-        return None
-
-    langs = [
-        {"language": r.language, "n": r.n, "pos_ratio": r.pos_ratio}
-        for r in rows
-    ]
-    total_n = sum(l["n"] for l in langs)
-    total_pos = sum(l["n"] * l["pos_ratio"] / 100 for l in langs)
-    avg = round(total_pos / total_n * 100, 1) if total_n else None
-
-    high = max(langs, key=lambda x: x["pos_ratio"])
-    low = min(langs, key=lambda x: x["pos_ratio"])
-    return {
-        "언어별": langs,
-        "전체_pos_ratio": avg,
-        "최고": {"language": high["language"], "pos_ratio": high["pos_ratio"]},
-        "최저": {"language": low["language"], "pos_ratio": low["pos_ratio"]},
-        "갭_pp": round(high["pos_ratio"] - low["pos_ratio"], 1),
-    }
-
-
 def get_segment_signals(client, app_id: int) -> dict:
     """섹션 ② 통합 입력 dict."""
     return {
         "플레이타임_코호트": get_playtime_cohorts(client, app_id),
-        "언어_갭": get_language_gap(client, app_id),
     }

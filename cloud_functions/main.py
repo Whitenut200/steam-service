@@ -26,6 +26,11 @@ from config.settings import KST, GCS_BUCKET, REVIEW_LANGUAGE, MAX_DAILY_REVIEWS_
 
 PROJECT_ID = os.getenv("GCP_PROJECT_ID", "steam-service-492701")
 DATASET = os.getenv("BQ_DATASET", "steam_data")
+
+# 리뷰 중간 저장 단위 — 이 건수가 모이거나 이 게임 수마다 BigQuery 에 저장
+REVIEW_FLUSH_ROWS = 3000
+REVIEW_FLUSH_GAMES = 50
+
 bq_client = bigquery.Client(project=PROJECT_ID)
 
 NEW_GAMES_GCS_PREFIX = "new_games"
@@ -124,7 +129,13 @@ def _dedup_reviews(rows: list[dict]) -> list[dict]:
     if not rids:
         return rows
     rid_list = ", ".join(f"'{r}'" for r in rids)
-    query = f"SELECT DISTINCT recommendation_id FROM `{PROJECT_ID}.{DATASET}.reviews` WHERE recommendation_id IN ({rid_list})"
+    # app_id 조건으로 클러스터(app_id, language)만 읽게 해 중간 저장마다 전체 테이블을 훑지 않게 함
+    app_list = ", ".join(str(int(a)) for a in {r["app_id"] for r in rows if r.get("app_id") is not None})
+    app_filter = f"app_id IN ({app_list}) AND " if app_list else ""
+    query = (
+        f"SELECT DISTINCT recommendation_id FROM `{PROJECT_ID}.{DATASET}.reviews` "
+        f"WHERE {app_filter}recommendation_id IN ({rid_list})"
+    )
     existing = {row.recommendation_id for row in bq_client.query(query).result()}
     filtered = [r for r in rows if r.get("recommendation_id") not in existing]
     if len(filtered) < len(rows):
@@ -225,11 +236,26 @@ def collect_daily(request):
         yesterday_news = _dedup_news(yesterday_news)
         insert_rows("news", yesterday_news)
 
-        # 5. 전날 리뷰(전체 언어) + 리뷰 요약 (KST 기준, 번역 없음)
+        # 5. 전날 한국어 리뷰 + 리뷰 요약(전체 언어 누적) (KST 기준, 번역 없음)
+        # 모아 두었다가 맨 끝에 한 번 저장하면, 함수 제한 시간(3600초)에 걸릴 때 그날 리뷰가 전부
+        # 사라진다 → 일정량마다 나눠 저장해 시간 초과가 나도 받은 만큼은 남게 한다.
+        # (중복 검사 쿼리의 ID 목록도 작게 유지 — 한 번에 수만 개면 쿼리 길이 1MB 한도에 걸림)
         yesterday_reviews = []
         review_summaries = []
         review_failures = 0
-        for app_id in all_app_ids:
+        reviews_inserted = 0
+        summaries_collected = 0
+
+        def flush_reviews():
+            nonlocal yesterday_reviews, review_summaries, reviews_inserted, summaries_collected
+            rows = _dedup_reviews(yesterday_reviews)
+            insert_rows("reviews", rows)
+            _append_review_summary(review_summaries)
+            reviews_inserted += len(rows)
+            summaries_collected += len(review_summaries)
+            yesterday_reviews, review_summaries = [], []
+
+        for idx, app_id in enumerate(all_app_ids, 1):
             try:
                 reviews, query_summary = collect_yesterday_reviews(
                     app_id, max_reviews=MAX_DAILY_REVIEWS_PER_GAME, language=REVIEW_LANGUAGE
@@ -259,9 +285,11 @@ def collect_daily(request):
                 print(f"  리뷰 수집 실패 (app_id={app_id}): {e}")
             time.sleep(0.5)
 
-        yesterday_reviews = _dedup_reviews(yesterday_reviews)
-        insert_rows("reviews", yesterday_reviews)
-        _append_review_summary(review_summaries)
+            if len(yesterday_reviews) >= REVIEW_FLUSH_ROWS or idx % REVIEW_FLUSH_GAMES == 0:
+                flush_reviews()
+                print(f"  리뷰 중간 저장: {idx}/{len(all_app_ids)}개 게임, 누적 {reviews_inserted}건")
+
+        flush_reviews()
 
         # 리뷰 수집이 절반 이상 실패하면 ERROR 로그 — 2026-10-22 API 종료가 7주간
         # status=success 로 묻혔던 일 재발 방지. 200은 유지(500이면 스케줄러가 재실행해 부하만 늘어남)
@@ -279,8 +307,8 @@ def collect_daily(request):
             "new_games": len(new_games),
             "price_snapshots": len(price_snapshots),
             "yesterday_news": len(yesterday_news),
-            "yesterday_reviews": len(yesterday_reviews),
-            "review_summaries": len(review_summaries),
+            "yesterday_reviews": reviews_inserted,
+            "review_summaries": summaries_collected,
         }
         print(f"수집 완료: {result}")
         return json.dumps(result), 200
